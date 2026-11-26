@@ -9,13 +9,89 @@ import type { PublishedRecord } from "@/lib/pipeline/registry";
 export function PublishedTable({
   records,
   adminUrl,
+  editable,
 }: {
   records: PublishedRecord[];
   adminUrl: string;
+  /** Products whose poster is still in Studio, so their text can be redone. */
+  editable: string[];
 }) {
   const router = useRouter();
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  // Per product: what is running, or how the last regenerate went.
+  const [notes, setNotes] = useState<Record<string, { text: string; error?: boolean }>>({});
+  const canEdit = useMemo(() => new Set(editable), [editable]);
+
+  function note(productId: string, text: string, error = false) {
+    setNotes((current) => ({ ...current, [productId]: { text, error } }));
+  }
+
+  /**
+   * Rewrite the title or description with Gemini, then republish that one
+   * product so the change is live — on this page there is no review screen
+   * to republish from afterwards.
+   */
+  async function regenerate(record: PublishedRecord, field: "title" | "description") {
+    const what = field === "title" ? "title" : "description";
+    if (
+      !confirm(
+        `Write a new ${what} for "${record.title}" with Gemini and republish it to Shopify?` +
+          (field === "title"
+            ? "\n\nIf the subject changes, the product takes that subject's next free number."
+            : ""),
+      )
+    ) {
+      return;
+    }
+    setBusy(record.productId);
+    try {
+      note(record.productId, `Writing a new ${what}…`);
+      const regen = await fetch(`/api/batches/${record.batchId}/regenerate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          field,
+          jobIds: [record.jobId],
+          includePublished: true,
+        }),
+      });
+      const regenBody = await regen.json().catch(() => null);
+      if (!regen.ok || !regenBody || regenBody.failed || !regenBody.updated) {
+        note(
+          record.productId,
+          regenBody?.failures?.[0] ?? regenBody?.error ?? `Could not write a new ${what}.`,
+          true,
+        );
+        return;
+      }
+
+      note(record.productId, "Republishing to Shopify…");
+      const publish = await fetch(`/api/batches/${record.batchId}/publish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ republish: true, jobIds: [record.jobId] }),
+      });
+      const publishBody = await publish.json().catch(() => null);
+      if (!publish.ok || !publishBody || publishBody.failed || !publishBody.published) {
+        note(
+          record.productId,
+          publishBody?.error ??
+            publishBody?.message ??
+            publishBody?.results?.find((r: { ok: boolean }) => !r.ok)?.detail ??
+            `New ${what} saved, but the republish failed — republish the batch.`,
+          true,
+        );
+        return;
+      }
+      note(record.productId, `New ${what} is live.`);
+      router.refresh();
+    } catch (cause) {
+      note(record.productId, cause instanceof Error ? cause.message : String(cause), true);
+    } finally {
+      setBusy(null);
+    }
+  }
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -107,6 +183,15 @@ export function PublishedTable({
                   <span className="block truncate text-xs text-ink-400">
                     {record.sourceName}
                   </span>
+                  {notes[record.productId] ? (
+                    <span
+                      className={`animate-fade-rise block text-xs ${
+                        notes[record.productId].error ? "text-danger-700" : "text-ink-500"
+                      }`}
+                    >
+                      {notes[record.productId].text}
+                    </span>
+                  ) : null}
                 </td>
                 <td className="px-4 py-2.5 text-ink-500">
                   {record.categoryLabel}
@@ -132,6 +217,28 @@ export function PublishedTable({
                       >
                         Open in Shopify
                       </a>
+                    ) : null}
+                    {canEdit.has(record.productId) ? (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy !== null}
+                          onClick={() => void regenerate(record, "title")}
+                          title="Write a new title with Gemini and republish"
+                        >
+                          ↻ Title
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy !== null}
+                          onClick={() => void regenerate(record, "description")}
+                          title="Write a new description with Gemini and republish"
+                        >
+                          ↻ Description
+                        </Button>
+                      </>
                     ) : null}
                     <Button
                       size="sm"

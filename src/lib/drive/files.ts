@@ -375,6 +375,12 @@ export async function uploadFile(options: {
   name: string;
   parentId: string;
   mimeType: string;
+  /**
+   * Replace the CONTENT of this existing file instead of creating a new one.
+   * The id, the name and every link to it stay the same — which is the point
+   * when a re-cropped print file replaces the one already filed.
+   */
+  fileId?: string;
   onProgress?: (sent: number, total: number) => void;
 }): Promise<Result<string>> {
   const token = await getAccessToken();
@@ -392,19 +398,24 @@ export async function uploadFile(options: {
   let sessionUrl: string;
   try {
     const start = await fetch(
-      `${UPLOAD_API}/files?uploadType=resumable&fields=id`,
+      options.fileId
+        ? `${UPLOAD_API}/files/${encodeURIComponent(options.fileId)}?uploadType=resumable&fields=id`
+        : `${UPLOAD_API}/files?uploadType=resumable&fields=id`,
       {
-        method: "POST",
+        // PATCH on an existing id updates it in place; `parents` cannot be
+        // sent on an update (Drive rejects it — moves use addParents).
+        method: options.fileId ? "PATCH" : "POST",
         headers: {
           Authorization: `Bearer ${token.value}`,
           "Content-Type": "application/json",
           "X-Upload-Content-Type": options.mimeType,
           "X-Upload-Content-Length": String(total),
         },
-        body: JSON.stringify({
-          name: options.name,
-          parents: [options.parentId],
-        }),
+        body: JSON.stringify(
+          options.fileId
+            ? { name: options.name }
+            : { name: options.name, parents: [options.parentId] },
+        ),
         signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
       },
     );

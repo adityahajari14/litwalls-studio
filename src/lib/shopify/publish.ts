@@ -21,7 +21,12 @@ import {
 import { categoriesFor } from "@/lib/print/categories";
 import { productOrientation } from "@/lib/print/orientation";
 import { requiredTagsFor, withRequiredTags } from "@/lib/print/tags";
-import { formatTitle, parseTitle, stripOfficial } from "@/lib/print/title";
+import {
+  formatTitle,
+  parseTitle,
+  stripOfficial,
+  subjectKey,
+} from "@/lib/print/title";
 import type {
   Batch,
   Category,
@@ -316,6 +321,17 @@ async function existingSequence(job: PosterJob): Promise<number | null> {
   return record ? (parseTitle(record.title)?.sequence ?? null) : null;
 }
 
+/** The subject a published product was last titled with, from the registry. */
+async function publishedSubject(
+  productId: string,
+  adopted: { title: string } | null,
+): Promise<string | null> {
+  const record = (await listPublished()).find((entry) => entry.productId === productId);
+  if (record?.subject) return record.subject;
+  const title = record?.title ?? adopted?.title;
+  return title ? (parseTitle(title)?.subject ?? null) : null;
+}
+
 export async function publishJob(options: {
   job: PosterJob;
   batch: Batch;
@@ -410,8 +426,17 @@ export async function publishJob(options: {
     : adopted
       ? (parseTitle(adopted.title)?.sequence ?? null)
       : null;
+  // The subject the existing product's number was claimed under. When the
+  // title has since been changed (regenerated, or edited by hand), keeping
+  // that number would put "New Subject #06" beside a different poster that
+  // already holds it — so a changed subject claims ITS next free number.
+  const previousSubject = productId ? await publishedSubject(productId, adopted) : null;
+  const subjectChanged =
+    previousSubject !== null && subjectKey(previousSubject) !== subjectKey(subject);
   const sequence = productId
-    ? (previousSequence ?? job.metadata?.sequence ?? numberer.claim(subject))
+    ? subjectChanged
+      ? numberer.claim(subject)
+      : (previousSequence ?? job.metadata?.sequence ?? numberer.claim(subject))
     : previousSequence !== null && numberer.reserve(subject, previousSequence)
       ? previousSequence
       : (job.metadata?.sequence ?? numberer.claim(subject));

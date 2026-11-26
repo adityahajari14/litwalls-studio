@@ -36,7 +36,7 @@ export function geminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY);
 }
 
-function model(): string {
+export function defaultModel(): string {
   return process.env.GEMINI_MODEL || DEFAULT_MODEL;
 }
 
@@ -55,6 +55,10 @@ export async function prepareImage(
 export type AskOptions<T> = {
   prompt: string;
   image?: { data: string; mimeType: string };
+  /** More images, sent after `image` in this order. */
+  images?: { data: string; mimeType: string }[];
+  /** Overrides GEMINI_MODEL for this one call. */
+  model?: string;
   /** JSON Schema describing the expected reply. */
   schema: Record<string, unknown>;
   /** Called with the parsed reply; return null to reject a malformed shape. */
@@ -98,11 +102,14 @@ export async function askGemini<T>(options: AskOptions<T>): Promise<Result<T>> {
   if (!apiKey) return err("GEMINI_API_KEY is not set");
 
   const input: unknown[] = [{ type: "text", text: options.prompt }];
-  if (options.image) {
+  for (const image of [
+    ...(options.image ? [options.image] : []),
+    ...(options.images ?? []),
+  ]) {
     input.push({
       type: "image",
-      data: options.image.data,
-      mime_type: options.image.mimeType,
+      data: image.data,
+      mime_type: image.mimeType,
     });
   }
 
@@ -113,7 +120,7 @@ export async function askGemini<T>(options: AskOptions<T>): Promise<Result<T>> {
   // the worse failure of the two because it looks like the model had nothing
   // to say.
   const body = JSON.stringify({
-    model: model(),
+    model: options.model || defaultModel(),
     input,
     response_format: options.schema,
   });

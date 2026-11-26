@@ -42,7 +42,7 @@ export async function POST(
     return Response.json({ error: "Batch not found." }, { status: 404 });
   }
 
-  let body: { field?: string; jobIds?: unknown };
+  let body: { field?: string; jobIds?: unknown; includePublished?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -55,6 +55,10 @@ export async function POST(
     );
   }
   const field = body.field;
+  // Set by the per-poster buttons (review screen, Published page), where a
+  // person asked for THIS product's title. The batch-wide button never sets
+  // it, so it cannot rename a shelf of live products in one click.
+  const includePublished = body.includePublished === true;
   const only = Array.isArray(body.jobIds)
     ? body.jobIds.filter((id): id is string => typeof id === "string")
     : null;
@@ -79,10 +83,12 @@ export async function POST(
     // description to. The Run button is what produces it.
     if (!job.metadata) return "skipped";
 
-    // A published product keeps its title: the number in it was claimed under
-    // the old subject, and a new subject on the old number could collide with
-    // another poster's. Its description is safe to rewrite and republish.
-    if (field === "title" && job.shopify?.productId) return "skipped";
+    // A published product keeps its title in a batch-wide run. Asked for one
+    // poster, it is rewritten; the republish then claims the new subject's
+    // next free number (see publishJob), so it cannot collide with another.
+    if (field === "title" && job.shopify?.productId && !includePublished) {
+      return "skipped";
+    }
 
     // The upscaled master when there is one; the original otherwise, so a
     // poster that has not reached the upscale stage can still be described.

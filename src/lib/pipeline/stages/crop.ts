@@ -4,14 +4,13 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import sharp from "sharp";
 
-import { cropRectFor, toPixelRect } from "@/lib/image/crop-rect";
+import { maxRectSize, toPixelRect } from "@/lib/image/crop-rect";
+import { cropTargetAspect, resolveCrop } from "@/lib/print/crop-plan";
 import { printOrientation } from "@/lib/print/orientation";
 import { finishPrintFile, PRINT_JPEG } from "@/lib/image/print-output";
 import { ensureDir, jobAsset, jobDir } from "@/lib/pipeline/paths";
 import { MASTER_FILE } from "@/lib/pipeline/stages/upscale";
 import {
-  cropAspectFor,
-  DPI_FLOOR,
   isLowRes,
   printDpi,
   sizeIdsFor,
@@ -35,30 +34,32 @@ import type {
  * triptych whose seams do not line up on the wall is scrap paper.
  */
 
-/** The crop to use for a size — a human's override wins over the computed one. */
+/**
+ * The crop to use for a size. Delegates to the pure `resolveCrop`, which the
+ * review screen's editor also uses, so the two cannot disagree.
+ */
 export function cropForSize(
   job: PosterJob,
   sizeId: SizeId,
   source: { width: number; height: number },
 ): NormRect {
-  // A human's edit always wins.
-  const override = job.cropOverrides[sizeId];
-  if (override) return override;
+  return resolveCrop(job, sizeId, source).rect;
+}
 
-  // Then a crop the model chose specifically for this shape. Only present for
-  // sizes whose aspect differs sharply from the source, where sliding a window
-  // over the subject box produces an arbitrary slice rather than a picture.
-  const ai = job.aiCrops?.[sizeId];
-  if (ai) return ai.rect;
-
-  return cropRectFor({
-    source,
-    // The orientation the FILES are cut in — portrait for a split poster
-    // whichever way round its source is, since a panel is a portrait sheet.
-    targetAspect: cropAspectFor(sizeId, job.kind, printOrientation(job)),
-    subject: job.focal?.subject,
-    anchor: job.focal?.anchor,
-  });
+/**
+ * The real density of a size's print file once the crop is taken into
+ * account. `probe.dpiBySize` assumes the largest window of the size's shape;
+ * a crop zoomed to 80% feeds the sheet 80% of those pixels.
+ */
+function croppedDpi(job: PosterJob, sizeId: SizeId, region: NormRect): number {
+  const full = job.probe!.dpiBySize[sizeId];
+  const source = { width: job.probe!.width, height: job.probe!.height };
+  const max = maxRectSize(
+    source.width / source.height,
+    cropTargetAspect(job, sizeId),
+  );
+  const scale = Math.min(1, region.height / max.height, region.width / max.width);
+  return Math.round(full * Math.max(scale, 0));
 }
 
 async function sha256(path: string): Promise<string> {
@@ -168,6 +169,7 @@ export async function cropAll(job: PosterJob): Promise<RenderedAsset[]> {
 
   for (const sizeId of sizeIdsFor(job.kind)) {
     const region = cropForSize(job, sizeId, source);
+    const dpi = croppedDpi(job, sizeId, region);
 
     if (job.kind === "split3") {
       // Panels are always portrait sheets, whatever the source's orientation.
@@ -197,8 +199,8 @@ export async function cropAll(job: PosterJob): Promise<RenderedAsset[]> {
           width: result.width,
           height: result.height,
           bytes: result.bytes,
-          dpi: job.probe.dpiBySize[sizeId],
-          lowRes: isLowRes(job.probe.dpiBySize[sizeId]),
+          dpi,
+          lowRes: isLowRes(dpi),
           crop: rect,
           sha256: await sha256(outPath),
         });
@@ -224,8 +226,8 @@ export async function cropAll(job: PosterJob): Promise<RenderedAsset[]> {
         width: result.width,
         height: result.height,
         bytes: result.bytes,
-        dpi: job.probe.dpiBySize[sizeId],
-        lowRes: isLowRes(job.probe.dpiBySize[sizeId]),
+        dpi,
+        lowRes: isLowRes(dpi),
         crop: region,
         sha256: await sha256(outPath),
       });

@@ -1,44 +1,34 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
-import { cropRectFor } from "@/lib/image/crop-rect";
-import { orientationOf } from "@/lib/print/orientation";
-import { cropAspectFor } from "@/lib/print/sizes";
 import { seamPositions } from "@/lib/print/split";
-import type {
-  FocalPoint,
-  NormRect,
-  PosterKind,
-  SizeId,
-} from "@/lib/print/types";
+import type { FocalPoint, NormRect, PosterKind } from "@/lib/print/types";
 
 /**
  * Drag a crop box over the artwork.
  *
- * Uses the SAME pure `cropRectFor` the render pipeline uses, so what is shown
- * here is exactly what will be cut — not an approximation that drifts as one
- * side or the other is edited.
+ * The box it draws is handed in, already resolved by the same `resolveCrop`
+ * the renderer uses — AI crop, shared adjustment, unlinked size and all — so
+ * what is shown here is exactly what will be cut.
  *
- * The box is constrained to the target aspect ratio at all times, because a
- * free-form box would let a user choose a crop the pipeline cannot honour.
+ * Only the position moves; the size comes from the size's shape and the zoom,
+ * so a drag can never produce a crop the pipeline would have to distort.
  */
 export function CropEditor({
   imageUrl,
   source,
-  sizeId,
   kind,
   focal,
-  value,
+  rect,
   onChange,
 }: {
   imageUrl: string;
   source: { width: number; height: number };
-  sizeId: SizeId;
   kind: PosterKind;
   focal: FocalPoint | null;
-  /** The current override, or null to show the computed crop. */
-  value: NormRect | null;
+  /** The crop this size will be cut with. */
+  rect: NormRect;
   onChange: (rect: NormRect) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -46,22 +36,6 @@ export function CropEditor({
   const dragState = useRef<{ startX: number; startY: number; rect: NormRect } | null>(
     null,
   );
-
-  // Derived from the source rather than passed in, so the box drawn here is
-  // the exact shape the crop stage will cut — including for a landscape
-  // artwork, whose sheet is the size turned on its side.
-  const targetAspect = cropAspectFor(
-    sizeId,
-    kind,
-    kind === "split3" ? "portrait" : orientationOf(source),
-  );
-  const computed = cropRectFor({
-    source,
-    targetAspect,
-    subject: focal?.subject,
-    anchor: focal?.anchor,
-  });
-  const rect = value ?? computed;
 
   const onPointerDown = (event: React.PointerEvent) => {
     const container = containerRef.current;
@@ -85,8 +59,6 @@ export function CropEditor({
       const dx = (event.clientX - state.startX) / bounds.width;
       const dy = (event.clientY - state.startY) / bounds.height;
 
-      // Only the position moves — the size is fixed by the aspect ratio, so
-      // dragging can never produce a crop the pipeline would have to distort.
       onChange({
         ...state.rect,
         x: clamp(state.rect.x + dx, 0, 1 - state.rect.width),

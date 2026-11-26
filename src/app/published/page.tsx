@@ -1,6 +1,7 @@
 import { PublishedTable } from "@/app/published/published-table";
 import { Empty, PageHeader } from "@/components/ui";
 import { listPublished } from "@/lib/pipeline/registry";
+import { readJob } from "@/lib/pipeline/store";
 import { storeAdminUrl } from "@/lib/shopify/env";
 
 export const metadata = { title: "Published · Litwalls Studio" };
@@ -18,6 +19,17 @@ export default async function PublishedPage() {
     listPublished(),
     Promise.resolve(safeAdminUrl()),
   ]);
+  // Only a product whose poster is still in Studio can have its text
+  // regenerated: Gemini needs the artwork, and the batch holds it.
+  const editable = (
+    await Promise.all(
+      records.map(async (record) =>
+        (await readJob(record.batchId, record.jobId).catch(() => null))
+          ? record.productId
+          : null,
+      ),
+    )
+  ).filter((id): id is string => id !== null);
 
   return (
     <main className="mx-auto w-full max-w-6xl px-6 py-8">
@@ -39,7 +51,11 @@ export default async function PublishedPage() {
         </div>
       ) : (
         <div className="mt-6">
-          <PublishedTable records={records} adminUrl={adminUrl} />
+          <PublishedTable
+            records={records}
+            adminUrl={adminUrl}
+            editable={editable}
+          />
         </div>
       )}
     </main>
