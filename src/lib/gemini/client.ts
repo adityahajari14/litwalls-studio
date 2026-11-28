@@ -32,6 +32,14 @@ const DEFAULT_MODEL = "gemini-3.5-flash-lite";
  */
 const MAX_EDGE = 1024;
 
+/**
+ * Every request has a deadline. Without one a stalled connection is only
+ * given up on by the OS — seen live at over ten minutes for a single crop
+ * review, holding the whole poster (and the batch behind it) hostage. A
+ * timeout counts as a transient failure and is retried like a 503.
+ */
+const REQUEST_TIMEOUT_MS = 90_000;
+
 export function geminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY);
 }
@@ -141,7 +149,9 @@ export async function askGemini<T>(options: AskOptions<T>): Promise<Result<T>> {
           "x-goog-api-key": apiKey,
         },
         body,
-        signal: options.signal,
+        signal: options.signal
+          ? AbortSignal.any([options.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+          : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         cache: "no-store",
       });
     } catch (cause) {
@@ -195,7 +205,11 @@ export async function askGemini<T>(options: AskOptions<T>): Promise<Result<T>> {
 
     const value = options.parse(parsed);
     if (value === null) {
-      return err(`Gemini reply did not match the expected shape`);
+      // The reply itself, abridged: "did not match" alone gives no clue
+      // whether the model misread the format or the parser is too strict.
+      return err(
+        `Gemini reply did not match the expected shape: ${text.slice(0, 200)}`,
+      );
     }
 
     return ok(value);

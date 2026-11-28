@@ -12,6 +12,7 @@ import {
   averageFrames,
   conformToAspect,
   cropRectFor,
+  frameContaining,
   frameFromRect,
   maxRectSize,
   rectFromFrame,
@@ -61,6 +62,8 @@ const MAX_REVIEW_ROUNDS = 3;
 const WORK_EDGE = 1600;
 /** Long edge of each preview sent to the reviewer. */
 const PREVIEW_EDGE = 768;
+/** Long edge of the outlined whole-artwork image sent to the reviewer. */
+const OVERVIEW_EDGE = 1024;
 
 /**
  * Set once the configured review model has been refused (unknown model,
@@ -69,8 +72,20 @@ const PREVIEW_EDGE = 768;
  */
 let reviewModelRefused = false;
 
+/**
+ * Until when the review model is skipped after a rate limit (429). Seen
+ * live: on this key the review model answered 429 for poster after poster,
+ * and each one waited out three backed-off attempts before falling back —
+ * most of a 100-second crop. For a few minutes after a 429, go straight to
+ * the default model instead; then try the better one again.
+ */
+let reviewModelCooldownUntil = 0;
+const RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
+
 function reviewModel(): string {
-  if (reviewModelRefused) return defaultModel();
+  if (reviewModelRefused || Date.now() < reviewModelCooldownUntil) {
+    return defaultModel();
+  }
   return process.env.GEMINI_REVIEW_MODEL || DEFAULT_REVIEW_MODEL;
 }
 
@@ -118,22 +133,31 @@ export function parseBox(value: unknown): NormRect | null {
   const [ymin, xmin, ymax, xmax] = value.map(Number);
   if (![ymin, xmin, ymax, xmax].every(Number.isFinite)) return null;
 
-  const x = Math.min(xmin, xmax) / 1000;
-  const y = Math.min(ymin, ymax) / 1000;
-  const width = Math.abs(xmax - xmin) / 1000;
-  const height = Math.abs(ymax - ymin) / 1000;
+  // Asked for "as large as possible", the model sometimes runs a box past
+  // the edge (seen live: xmax 1189). That is still a clear answer — "all of
+  // it, this way" — so a modest overshoot is clamped to the image rather
+  // than thrown away. Anything wilder means the format was misread.
+  const OVERSHOOT = 250;
+  if (
+    [ymin, xmin, ymax, xmax].some((v) => v < -OVERSHOOT || v > 1000 + OVERSHOOT)
+  ) {
+    return null;
+  }
+  // Clamped and differenced in the model's 0-1000 units, divided once at
+  // the end, so 200..800 is exactly 0.6 rather than 0.6000000000000001.
+  const clampUnits = (v: number) => Math.min(1000, Math.max(0, v));
+  const x0 = clampUnits(Math.min(xmin, xmax));
+  const x1 = clampUnits(Math.max(xmin, xmax));
+  const y0 = clampUnits(Math.min(ymin, ymax));
+  const y1 = clampUnits(Math.max(ymin, ymax));
 
   // A sliver means the model misread the format; better no answer.
-  if (width < 0.1 || height < 0.1) return null;
-  if (x < -0.02 || y < -0.02 || x + width > 1.02 || y + height > 1.02) return null;
-
-  const cx = Math.max(0, x);
-  const cy = Math.max(0, y);
+  if (x1 - x0 < 100 || y1 - y0 < 100) return null;
   return {
-    x: cx,
-    y: cy,
-    width: Math.min(width, 1 - cx),
-    height: Math.min(height, 1 - cy),
+    x: x0 / 1000,
+    y: y0 / 1000,
+    width: (x1 - x0) / 1000,
+    height: (y1 - y0) / 1000,
   };
 }
 
@@ -154,6 +178,18 @@ function unitsFor(aspect: number, source: { width: number; height: number }) {
   return { w: Math.round(max.width * 1000), h: Math.round(max.height * 1000) };
 }
 
+/**
+ * The model chooses WHERE the crop sits, never how far it zooms.
+ *
+ * Seen live on real posters: asked for "as large as possible", the proposer
+ * still zoomed to 79% on a car (clipping both wings) and to 87% on a portrait
+ * (helmet jammed against the top) — print resolution and artwork thrown away
+ * for no reason. Zooming is left to the human, who has a slider for it.
+ */
+function positionOnly(frame: CropFrame): CropFrame {
+  return { ...frame, scale: 1 };
+}
+
 // ─── 1. Propose ─────────────────────────────────────────────────────────────
 
 const PROPOSE_SCHEMA = {
@@ -172,8 +208,8 @@ function proposePrompt(options: {
   const units = unitsFor(shape.aspect, source);
   return [
     `This poster artwork will be printed at ${shape.labels.join(", ")}: a sheet`,
-    `of ${shapeWords(shape.aspect)}. Choose the crop a professional print`,
-    "studio would choose for that shape.",
+    `of ${shapeWords(shape.aspect)}. Position the crop the way a professional`,
+    "print studio would for that shape.",
     "",
     ...(kind === "split3"
       ? [
@@ -188,11 +224,8 @@ function proposePrompt(options: {
     "   it can fit; if it cannot, keep the face and upper body.",
     "2. Text, titles, logos and signatures go entirely inside the crop or",
     "   entirely outside it — never a clipped letter.",
-    "3. As LARGE as possible. Everything cropped away is print resolution lost.",
-    "   Only go tighter than the largest window to remove a plain border, frame,",
-    "   scan edge or watermark — or when that is the only way to keep rule 1.",
-    "4. Balanced framing: do not jam the subject against an edge unless the",
-    "   original composition already does.",
+    "3. Balanced framing: leave breathing room above a head, and do not jam",
+    "   the subject against an edge unless the original composition does.",
     "",
     ...(focal && focal.source === "gemini"
       ? [
@@ -203,10 +236,9 @@ function proposePrompt(options: {
       : []),
     "Return JSON:",
     '- "box_2d": [ymin, xmin, ymax, xmax], integers 0-1000 normalized to this',
-    "  image. In these units the largest crop of the right shape is",
-    `  ${units.w} wide by ${units.h} tall. Your box MUST keep that same`,
-    `  width:height proportion (${units.w}:${units.h}); scale both down equally`,
-    "  only if rule 3 allows.",
+    "  image. The crop's SIZE is fixed — always the largest window of this",
+    `  shape, ${units.w} wide by ${units.h} tall in these units. Your only`,
+    "  choice is WHERE it sits, so the box must be exactly that size.",
     '- "reason": under 15 words — what you kept and why.',
   ].join("\n");
 }
@@ -237,7 +269,7 @@ async function propose(options: {
   }
   const rect = conformToAspect(result.value.rect, options.shape.aspect, options.source);
   return {
-    frame: frameFromRect(rect, options.source, options.shape.aspect),
+    frame: positionOnly(frameFromRect(rect, options.source, options.shape.aspect)),
     reason: result.value.reason,
   };
 }
@@ -256,14 +288,32 @@ const REVIEW_SCHEMA = {
 
 type Review = { verdict: "good" | "fix"; notes: string; rect: NormRect | null };
 
+/**
+ * The edges of a crop that ARE the artwork's own edges. Content cut there
+ * was never in the artwork, so no crop can bring it back — and a reviewer
+ * not told so asks for exactly that (seen live: "shift up" on a crop already
+ * at the top, three rounds running).
+ */
+function edgesAtLimit(rect: NormRect): string[] {
+  const EPS = 0.005;
+  return [
+    rect.y <= EPS && "top",
+    rect.y + rect.height >= 1 - EPS && "bottom",
+    rect.x <= EPS && "left",
+    rect.x + rect.width >= 1 - EPS && "right",
+  ].filter((edge): edge is string => Boolean(edge));
+}
+
 function reviewPrompt(options: {
   shapes: CropShape[];
   kind: PosterKind;
   source: { width: number; height: number };
+  rect: NormRect;
 }): string {
   const { shapes, kind, source } = options;
   const primary = shapes[0];
   const units = unitsFor(primary.aspect, source);
+  const limits = edgesAtLimit(options.rect);
   return [
     "You are the quality check on a crop another model chose for a printed",
     "poster. Be strict: this exact file is printed and sold.",
@@ -284,17 +334,23 @@ function reviewPrompt(options: {
     ...(kind === "split3" ? ["- a panel seam runs through a face or eyes"] : []),
     "- something clearly important was cropped away while empty background",
     "  was kept",
-    "- the crop is zoomed in further than it needs to be (resolution wasted)",
     "- the framing is badly off balance",
     'Otherwise answer "good". Do not ask for changes that are only taste.',
+    ...(limits.length > 0
+      ? [
+          "",
+          `The crop's ${limits.join(", ")} edge${limits.length > 1 ? "s are" : " is"} the`,
+          "artwork's own edge: anything cut off there is cut off in the original",
+          "artwork and no crop can recover it. Do not ask to move past it.",
+        ]
+      : []),
     "",
     "Return JSON:",
     '- "verdict": "good" or "fix".',
     '- "notes": under 20 words — what is wrong, or what you checked.',
-    '- "box_2d": ONLY with "fix" — your corrected crop on Image 1, as',
-    "  [ymin, xmin, ymax, xmax] integers 0-1000. The largest crop of the right",
-    `  shape is ${units.w} wide by ${units.h} tall in these units; keep that`,
-    `  ${units.w}:${units.h} proportion, scaling both down equally only if needed.`,
+    '- "box_2d": ONLY with "fix" — the corrected crop on Image 1, as',
+    "  [ymin, xmin, ymax, xmax] integers 0-1000. Same size as the red box",
+    `  (${units.w} wide by ${units.h} tall in these units) — only moved.`,
   ].join("\n");
 }
 
@@ -315,7 +371,15 @@ function encode(buffer: Buffer) {
 
 /** The whole artwork with the crop outlined, and seams for a split. */
 async function overview(work: WorkImage, rect: NormRect, kind: PosterKind) {
-  const { width: w, height: h } = work;
+  // Shrunk FIRST, in its own pass, and the outline drawn at the shrunk size.
+  // Sharp always resizes before it composites, whatever order the calls are
+  // chained in, so an overlay drawn at the working size and a resize in the
+  // same pipeline fails with "Image to composite must have same dimensions
+  // or smaller" — on every poster.
+  const { data: base, info } = await sharp(work.buffer)
+    .resize(OVERVIEW_EDGE, OVERVIEW_EDGE, { fit: "inside" })
+    .toBuffer({ resolveWithObject: true });
+  const { width: w, height: h } = info;
   const stroke = Math.max(3, Math.round(Math.max(w, h) / 200));
   const px = { x: rect.x * w, y: rect.y * h, w: rect.width * w, h: rect.height * h };
   const seams =
@@ -329,9 +393,8 @@ async function overview(work: WorkImage, rect: NormRect, kind: PosterKind) {
           .join("")
       : "";
   const svg = `<svg width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg"><rect x="${px.x}" y="${px.y}" width="${px.w}" height="${px.h}" fill="none" stroke="red" stroke-width="${stroke}"/>${seams}</svg>`;
-  const buffer = await sharp(work.buffer)
+  const buffer = await sharp(base)
     .composite([{ input: Buffer.from(svg) }])
-    .resize(1024, 1024, { fit: "inside" })
     .jpeg({ quality: 85 })
     .toBuffer();
   return encode(buffer);
@@ -375,11 +438,14 @@ async function review(options: {
     ...(await Promise.all(rects.map((rect) => preview(work, rect, kind)))),
   ];
 
-  const ask = (model: string) =>
+  const ask = (model: string, maxAttempts: number) =>
     askGemini<Review>({
-      prompt: reviewPrompt({ shapes, kind, source }),
+      prompt: reviewPrompt({ shapes, kind, source, rect: rects[0] }),
       images,
       model,
+      // A review is worth waiting a little longer for than a proposal: an
+      // unreviewed crop is the one most likely to reach a customer wrong.
+      maxAttempts,
       schema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
       parse: (value) => {
         if (typeof value !== "object" || value === null) return null;
@@ -394,18 +460,23 @@ async function review(options: {
     });
 
   const model = reviewModel();
-  let result = await ask(model);
-  // A 4xx other than rate limiting means the review model itself was refused
-  // (unknown name, no access). Fall back to the default model for this and
-  // every later poster rather than leaving them all unreviewed.
-  if (
-    !result.ok &&
-    model !== defaultModel() &&
-    /returned 4(?!29)\d\d/.test(result.error)
-  ) {
-    console.warn(`crop review: model "${model}" refused, using ${defaultModel()}: ${result.error}`);
-    reviewModelRefused = true;
-    result = await ask(defaultModel());
+  // The preferred review model gets one try: if it fails, the default model
+  // is next in line anyway, so waiting out retries on it only adds delay.
+  // The default model, as the last resort, gets the patient retries.
+  const preferred = model !== defaultModel();
+  let result = await ask(model, preferred ? 1 : 3);
+  // The review model failed — refused (unknown name, no access), overloaded
+  // (503) or unreachable. A review by the default model beats none: seen
+  // live, a 503 let a crop that clipped both wings of a car through as
+  // "unreviewed". Only a refusal is remembered for later posters; an
+  // overload is usually gone by the next one.
+  if (!result.ok && preferred) {
+    if (/returned 4(?!29)\d\d/.test(result.error)) reviewModelRefused = true;
+    if (/returned 429/.test(result.error)) {
+      reviewModelCooldownUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+    }
+    console.warn(`crop review: "${model}" failed (${result.error}); retrying with ${defaultModel()}`);
+    result = await ask(defaultModel(), 3);
   }
   if (!result.ok) {
     console.warn(`crop review (${options.sourceName}): ${result.error}`);
@@ -448,7 +519,7 @@ export async function aiCropFor(options: {
     const primary = shapes[0];
     let frame =
       averageFrames(proposals.map((p) => p.frame)) ??
-      frameFromRect(
+      positionOnly(frameFromRect(
         cropRectFor({
           source,
           targetAspect: primary.aspect,
@@ -457,10 +528,36 @@ export async function aiCropFor(options: {
         }),
         source,
         primary.aspect,
-      );
+      ));
+    // Whatever the models say, never cut the subject when the crop has room
+    // for it. Independent of the reviewer, so it holds even when the
+    // reviewer cannot be reached.
+    const keepSubject = (candidate: CropFrame): CropFrame => {
+      if (!focal || focal.source !== "gemini" || focal.confidence < 0.5) {
+        return candidate;
+      }
+      let guarded = candidate;
+      for (const shape of shapes) {
+        guarded = frameContaining(guarded, focal.subject, source, shape.aspect);
+      }
+      return guarded;
+    };
+    frame = keepSubject(frame);
+
     const reason =
       proposals.map((p) => p.reason).find(Boolean) ??
       (proposals.length === 0 ? "Centred on the subject (no AI proposal)." : "");
+
+    const sameCut = (a: CropFrame, b: CropFrame) =>
+      shapes.every((shape) => {
+        const ra = rectFromFrame(a, source, shape.aspect);
+        const rb = rectFromFrame(b, source, shape.aspect);
+        return (
+          Math.abs(ra.x - rb.x) < 0.01 &&
+          Math.abs(ra.y - rb.y) < 0.01 &&
+          Math.abs(ra.width - rb.width) < 0.01
+        );
+      });
 
     // 3. Review, correct, review again.
     const work = await workImage(options.master);
@@ -478,6 +575,12 @@ export async function aiCropFor(options: {
       }
       rounds = round;
       notes = verdict.notes;
+      if (process.env.CROP_DEBUG) {
+        console.log(
+          `crop review (${sourceName}) round ${round}: ${verdict.verdict}`,
+          JSON.stringify({ frame, box: verdict.rect }),
+        );
+      }
 
       if (verdict.verdict === "good") {
         status = round === 1 ? "approved" : "corrected";
@@ -488,11 +591,24 @@ export async function aiCropFor(options: {
         status = "flagged";
         break;
       }
-      frame = frameFromRect(
-        conformToAspect(verdict.rect, primary.aspect, source),
-        source,
-        primary.aspect,
+      const corrected = keepSubject(
+        positionOnly(
+          frameFromRect(
+            conformToAspect(verdict.rect, primary.aspect, source),
+            source,
+            primary.aspect,
+          ),
+        ),
       );
+      // A "fix" that cuts the same pixels is a change the artwork has no room
+      // for — typically "move up" on a crop already at the top. Compared on
+      // the rects, not the frames: a frame pinned against an edge can change
+      // its centre without moving the cut at all (seen live, three rounds).
+      if (sameCut(corrected, frame)) {
+        status = "flagged";
+        break;
+      }
+      frame = corrected;
       // The last round's fix is applied but has no round left to verify it.
       if (round === MAX_REVIEW_ROUNDS) status = "flagged";
     }

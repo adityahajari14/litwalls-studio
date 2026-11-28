@@ -5,6 +5,7 @@ import { cropShapes, parseBox } from "../src/lib/gemini/crop-ai.ts";
 import {
   averageFrames,
   conformToAspect,
+  frameContaining,
   frameFromRect,
   isValidRect,
   MIN_FRAME_SCALE,
@@ -204,4 +205,55 @@ test("a re-cropped print file makes the poster unfiled until Drive is updated", 
     drive: { ...pinned!, hashes: { "sizes/A3.png": "new" } },
   };
   assert.equal(driveFiled(updated), true);
+});
+
+// ─── Never cut the subject when there is room ───────────────────────────────
+
+/** Whether `inner` lies within `outer`, allowing float error. */
+function contains(
+  outer: { x: number; y: number; width: number; height: number },
+  inner: { x: number; y: number; width: number; height: number },
+) {
+  const e = 1e-9;
+  return (
+    inner.x >= outer.x - e &&
+    inner.y >= outer.y - e &&
+    inner.x + inner.width <= outer.x + outer.width + e &&
+    inner.y + inner.height <= outer.y + outer.height + e
+  );
+}
+
+test("a zoomed-in frame that clips the subject is widened to keep it", () => {
+  // The live Ferrari: the model zoomed to 0.79 and cut both wings, although
+  // the full-width crop holds the whole car.
+  const source = { width: 3586, height: 5382 };
+  const car = { x: 0.15, y: 0.075, width: 0.755, height: 0.84 };
+  const zoomed = { cx: 0.419, cy: 0.5, scale: 0.79 };
+  for (const sizeId of ["A3", "13x19"] as const) {
+    const aspect = cropAspectFor(sizeId, "normal", "portrait");
+    assert.equal(contains(rectFromFrame(zoomed, source, aspect), car), false);
+    const fixed = frameContaining(zoomed, car, source, aspect);
+    assert.ok(contains(rectFromFrame(fixed, source, aspect), car), sizeId);
+  }
+});
+
+test("a frame that already keeps the subject is left alone", () => {
+  const aspect = cropAspectFor("A3", "normal", "portrait");
+  const frame = { cx: 0.5, cy: 0.5, scale: 0.9 };
+  const small = { x: 0.4, y: 0.4, width: 0.2, height: 0.2 };
+  assert.deepEqual(frameContaining(frame, small, PORTRAIT, aspect), frame);
+});
+
+test("a subject too big for any crop does not drag the frame around", () => {
+  const aspect = cropAspectFor("A3", "normal", "portrait");
+  const frame = { cx: 0.5, cy: 0.3, scale: 1 };
+  const whole = { x: 0, y: 0, width: 1, height: 1 };
+  // Height cannot fit (the window is shorter than the image), so cy stays.
+  assert.equal(frameContaining(frame, whole, PORTRAIT, aspect).cy, 0.3);
+});
+
+test("parseBox clamps a box that runs past the edge instead of dropping it", () => {
+  // Seen live: "as wide as possible" came back with xmax 1189.
+  assert.deepEqual(parseBox([0, 0, 1000, 1189]), { x: 0, y: 0, width: 1, height: 1 });
+  assert.equal(parseBox([0, 0, 1000, 2000]), null);
 });

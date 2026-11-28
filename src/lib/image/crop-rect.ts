@@ -195,6 +195,54 @@ export function frameFromRect(
   };
 }
 
+/**
+ * Adjust a frame so its rect for `targetAspect` contains `subject` — zooming
+ * out first, then sliding — as far as the image allows.
+ *
+ * A model asked to "keep the whole car" will still sometimes return a box
+ * that clips both wings. Checking that against the subject box it found
+ * earlier is cheap and does not depend on a second model being reachable.
+ *
+ * Mirrors `cropRectFor`: an axis where the subject cannot fit even at full
+ * size is left alone, since sliding there only trades one cut for another.
+ * Position is only changed on an axis that actually had to move, so a frame
+ * pinned against an edge for one shape keeps its value for the others.
+ */
+export function frameContaining(
+  frame: CropFrame,
+  subject: NormRect,
+  source: { width: number; height: number },
+  targetAspect: number,
+): CropFrame {
+  const max = maxRectSize(source.width / source.height, targetAspect);
+  const needed = Math.min(
+    1,
+    Math.max(subject.width / max.width, subject.height / max.height),
+  );
+  const scale = clamp(Math.max(frame.scale, needed), MIN_FRAME_SCALE, 1);
+  const rect = rectFromFrame({ ...frame, scale }, source, targetAspect);
+
+  let { x, y } = rect;
+  if (subject.width <= rect.width + 1e-9) {
+    if (subject.x < x) x = subject.x;
+    if (subject.x + subject.width > x + rect.width) {
+      x = subject.x + subject.width - rect.width;
+    }
+  }
+  if (subject.height <= rect.height + 1e-9) {
+    if (subject.y < y) y = subject.y;
+    if (subject.y + subject.height > y + rect.height) {
+      y = subject.y + subject.height - rect.height;
+    }
+  }
+
+  return {
+    cx: Math.abs(x - rect.x) > 1e-9 ? x + rect.width / 2 : frame.cx,
+    cy: Math.abs(y - rect.y) > 1e-9 ? y + rect.height / 2 : frame.cy,
+    scale,
+  };
+}
+
 /** The mean of several frames: one crop that every size can share. */
 export function averageFrames(frames: readonly CropFrame[]): CropFrame | null {
   if (frames.length === 0) return null;
