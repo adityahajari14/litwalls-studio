@@ -32,11 +32,19 @@ const DEFAULT_MODEL = "gemini-3.5-flash-lite";
  */
 const MAX_EDGE = 1024;
 
+/**
+ * Every request has a deadline. Without one a stalled connection is only
+ * given up on by the OS — seen live at over ten minutes for a single crop
+ * review, holding the whole poster (and the batch behind it) hostage. A
+ * timeout counts as a transient failure and is retried like a 503.
+ */
+const REQUEST_TIMEOUT_MS = 90_000;
+
 export function geminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY);
 }
 
-function model(): string {
+export function defaultModel(): string {
   return process.env.GEMINI_MODEL || DEFAULT_MODEL;
 }
 
@@ -55,6 +63,10 @@ export async function prepareImage(
 export type AskOptions<T> = {
   prompt: string;
   image?: { data: string; mimeType: string };
+  /** More images, sent after `image` in this order. */
+  images?: { data: string; mimeType: string }[];
+  /** Overrides GEMINI_MODEL for this one call. */
+  model?: string;
   /** JSON Schema describing the expected reply. */
   schema: Record<string, unknown>;
   /** Called with the parsed reply; return null to reject a malformed shape. */
@@ -98,11 +110,14 @@ export async function askGemini<T>(options: AskOptions<T>): Promise<Result<T>> {
   if (!apiKey) return err("GEMINI_API_KEY is not set");
 
   const input: unknown[] = [{ type: "text", text: options.prompt }];
-  if (options.image) {
+  for (const image of [
+    ...(options.image ? [options.image] : []),
+    ...(options.images ?? []),
+  ]) {
     input.push({
       type: "image",
-      data: options.image.data,
-      mime_type: options.image.mimeType,
+      data: image.data,
+      mime_type: image.mimeType,
     });
   }
 
@@ -113,7 +128,7 @@ export async function askGemini<T>(options: AskOptions<T>): Promise<Result<T>> {
   // the worse failure of the two because it looks like the model had nothing
   // to say.
   const body = JSON.stringify({
-    model: model(),
+    model: options.model || defaultModel(),
     input,
     response_format: options.schema,
   });
@@ -134,7 +149,9 @@ export async function askGemini<T>(options: AskOptions<T>): Promise<Result<T>> {
           "x-goog-api-key": apiKey,
         },
         body,
-        signal: options.signal,
+        signal: options.signal
+          ? AbortSignal.any([options.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+          : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         cache: "no-store",
       });
     } catch (cause) {
@@ -188,7 +205,11 @@ export async function askGemini<T>(options: AskOptions<T>): Promise<Result<T>> {
 
     const value = options.parse(parsed);
     if (value === null) {
-      return err(`Gemini reply did not match the expected shape`);
+      // The reply itself, abridged: "did not match" alone gives no clue
+      // whether the model misread the format or the parser is too strict.
+      return err(
+        `Gemini reply did not match the expected shape: ${text.slice(0, 200)}`,
+      );
     }
 
     return ok(value);

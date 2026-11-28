@@ -134,8 +134,16 @@ export async function uploadToDrive(job: PosterJob): Promise<Result<DriveRefs>> 
   const existing: DriveRefs = job.drive ?? { folderId: folder.value, files: {} };
   // A changed folder id means the poster was renamed; the old uploads no
   // longer apply, so start the file map again rather than mixing locations.
-  const files =
-    existing.folderId === folder.value ? { ...existing.files } : {};
+  const sameFolder = existing.folderId === folder.value;
+  const files = sameFolder ? { ...existing.files } : {};
+  // What each Drive copy was rendered from. A print whose asset has changed
+  // since (it was re-cropped) is replaced in place rather than skipped.
+  const hashes: Record<string, string> = sameFolder ? { ...(existing.hashes ?? {}) } : {};
+  const save = () =>
+    updateJob(job.batchId, job.id, (current) => ({
+      ...current,
+      drive: { folderId: folder.value, files, hashes },
+    }));
 
   // What goes to Drive is the artwork a printer needs, and nothing else:
   //   - the original, byte for byte, exactly as it was supplied; and
@@ -155,16 +163,26 @@ export async function uploadToDrive(job: PosterJob): Promise<Result<DriveRefs>> 
       key: keys.original,
       name: `original${extensionOf(job.sourceRelPath)}`,
       render: null as null | ((outPath: string) => Promise<void>),
+      hash: null as string | null,
     },
     ...keys.prints.map(({ key, name, asset }) => ({
       key,
       name,
       render: (outPath: string) => renderLosslessPrintFile(job, asset, outPath),
+      hash: asset.sha256 as string | null,
     })),
   ];
 
   for (const target of targets) {
-    if (files[target.key]) continue; // already uploaded
+    const filedId = files[target.key];
+    // Uploaded, and either current or filed before hashes existed (which is
+    // read as current — see `pinDriveHashes` for how those become stale).
+    const stale =
+      filedId !== undefined &&
+      target.hash !== null &&
+      hashes[target.key] !== undefined &&
+      hashes[target.key] !== target.hash;
+    if (filedId && !stale) continue;
 
     // Rendered into the job's own folder and removed once uploaded, so a
     // finished poster is not left holding a second, lossless copy of every size.
@@ -188,44 +206,49 @@ export async function uploadToDrive(job: PosterJob): Promise<Result<DriveRefs>> 
     // Drive finishing the upload and the id being saved. Adopt it rather than
     // uploading a duplicate beside it. Matched on name AND byte size, so it
     // can only ever be this poster's own file.
+    // Skipped when REPLACING: the stale file is there under this very name,
+    // and adopting it would keep the old crop.
     const size = await stat(localPath).then((s) => s.size).catch(() => -1);
-    const onDrive = size >= 0 ? await findFile(target.name, folder.value, size) : null;
+    const onDrive =
+      !stale && size >= 0 ? await findFile(target.name, folder.value, size) : null;
     if (onDrive?.ok && onDrive.value) {
       if (target.render) await rm(localPath, { force: true }).catch(() => undefined);
       files[target.key] = onDrive.value;
-      await updateJob(job.batchId, job.id, (current) => ({
-        ...current,
-        drive: { folderId: folder.value, files },
-      }));
+      if (target.hash) hashes[target.key] = target.hash;
+      await save();
       continue;
     }
 
-    const result = await uploadFile({
-      localPath,
-      name: target.name,
-      parentId: folder.value,
-      mimeType: mimeFor(target.name),
-    });
+    const upload = (fileId?: string) =>
+      uploadFile({
+        localPath,
+        name: target.name,
+        parentId: folder.value,
+        mimeType: mimeFor(target.name),
+        fileId,
+      });
+    // Same file, new content: links to it, and the folder, stay as they are.
+    let result = await upload(stale ? filedId : undefined);
+    // The old copy was deleted on Drive by hand: file a fresh one instead of
+    // failing on it forever.
+    if (stale && !result.ok && /\b404\b/.test(result.error)) {
+      result = await upload();
+    }
     if (target.render) await rm(localPath, { force: true }).catch(() => undefined);
 
     if (!result.ok) {
       // Persist what did land before giving up, so a retry resumes rather
       // than starting from nothing.
-      await updateJob(job.batchId, job.id, (current) => ({
-        ...current,
-        drive: { folderId: folder.value, files },
-      }));
+      await save();
       return result;
     }
 
     files[target.key] = result.value;
-    await updateJob(job.batchId, job.id, (current) => ({
-      ...current,
-      drive: { folderId: folder.value, files },
-    }));
+    if (target.hash) hashes[target.key] = target.hash;
+    await save();
   }
 
-  return ok({ folderId: folder.value, files });
+  return ok({ folderId: folder.value, files, hashes });
 }
 
 /**

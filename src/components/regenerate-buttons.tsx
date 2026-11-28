@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui";
 
@@ -35,7 +35,14 @@ const COPY: Record<Field, { button: string; busy: string; confirm: string }> = {
  * product's number and URL, the description is just prose, and being able to
  * redo one without risking the other is the whole point.
  */
-export function RegenerateButtons({ batchId }: { batchId: string }) {
+export function RegenerateButtons({
+  batchId,
+  extra,
+}: {
+  batchId: string;
+  /** More batch-wide actions shown on the same row (e.g. re-crop). */
+  extra?: ReactNode;
+}) {
   const router = useRouter();
   const [pending, setPending] = useState<Field | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -84,6 +91,7 @@ export function RegenerateButtons({ batchId }: { batchId: string }) {
             {pending === field ? COPY[field].busy : COPY[field].button}
           </Button>
         ))}
+        {extra}
         {message ? (
           <span className="animate-fade-rise text-xs text-ink-600">{message}</span>
         ) : null}

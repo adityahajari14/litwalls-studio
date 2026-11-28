@@ -1,4 +1,5 @@
 import { enqueueDrive } from "@/lib/drive/queue";
+import { recropRunning } from "@/lib/pipeline/recrop-runs";
 import { listPublished } from "@/lib/pipeline/registry";
 import { readSettings } from "@/lib/pipeline/settings";
 import { listJobs, readBatch, readJob, updateJob } from "@/lib/pipeline/store";
@@ -46,6 +47,17 @@ export async function POST(
   const batch = await readBatch(batchId);
   if (!batch) {
     return Response.json({ error: "Batch not found." }, { status: 404 });
+  }
+
+  // The re-crop is rewriting the print files and mockups this would upload.
+  if (recropRunning(batchId)) {
+    return Response.json(
+      {
+        error:
+          "This batch is being re-cropped right now. Publish once that has finished.",
+      },
+      { status: 409 },
+    );
   }
 
   let status: "ACTIVE" | "DRAFT" = "DRAFT";

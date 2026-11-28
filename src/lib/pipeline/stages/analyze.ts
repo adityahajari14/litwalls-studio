@@ -1,11 +1,7 @@
 import "server-only";
 
 import { findFocalPoint } from "@/lib/gemini/focal";
-import {
-  conformToAspect,
-  needsReframe,
-  reframeForAspect,
-} from "@/lib/gemini/reframe";
+import { aiCropFor } from "@/lib/gemini/crop-ai";
 import { describePoster } from "@/lib/gemini/metadata";
 import { jobAsset } from "@/lib/pipeline/paths";
 import { MASTER_FILE } from "@/lib/pipeline/stages/upscale";
@@ -13,14 +9,13 @@ import { readBatch } from "@/lib/pipeline/store";
 import { fetchCatalogue } from "@/lib/shopify/numbering";
 import { fetchCategories } from "@/lib/shopify/collections";
 import { categoriesFor, isAutoBatch, resolveCategories } from "@/lib/print/categories";
-import { printOrientation } from "@/lib/print/orientation";
+import { cropTargetAspect } from "@/lib/print/crop-plan";
 import { parseTitle } from "@/lib/print/title";
-import { cropAspectFor, sizesFor } from "@/lib/print/sizes";
+import { sizesFor } from "@/lib/print/sizes";
 import type {
   AiMetadata,
   Category,
   FocalPoint,
-  NormRect,
   PosterJob,
 } from "@/lib/print/types";
 
@@ -79,7 +74,10 @@ export async function analyze(job: PosterJob): Promise<Partial<PosterJob>> {
   // key is present, without needing the job deleted and re-uploaded.
   const needsMetadata = !job.metadata || job.metadata.source === "fallback";
   const needsFocal = !job.focal || job.focal.source === "fallback";
-  const needsCrops = job.aiCrops === undefined;
+  // Posters analysed before the shared, reviewed crop existed keep their old
+  // per-size crops until someone re-crops them: re-running a batch must not
+  // quietly move crops a human already looked at.
+  const needsCrops = job.aiCrop === undefined && job.aiCrops === undefined;
   // An auto batch has no collection of its own, so filing this poster is real
   // work this stage owes — and work that survives a re-run, since a job whose
   // metadata was already written by an earlier version has a suggestion
@@ -121,13 +119,14 @@ export async function analyze(job: PosterJob): Promise<Partial<PosterJob>> {
       : Promise.resolve(job.focal!),
   ]);
 
-  const aiCrops = needsCrops ? await reframeSizes(job) : job.aiCrops;
+  // After the focal point, which the crop model is given as a hint.
+  const aiCrop = needsCrops ? await cropWithAi({ ...job, focal }) : job.aiCrop;
 
   const categories = needsCategories
     ? filedInto(metadata, available)
     : job.categories;
 
-  return { metadata, focal, aiCrops, categories };
+  return { metadata, focal, aiCrop, categories };
 }
 
 /**
@@ -149,56 +148,22 @@ function filedInto(
 }
 
 /**
- * Ask for a purpose-chosen crop at each size whose shape differs sharply from
- * the source.
- *
- * Sizes that share an aspect ratio share one answer — A5, A4 and A3 are all
- * 1:√2, so asking three times would be three identical questions and three
- * charges. Sequential rather than parallel because the batch runner already
- * runs two jobs at once, and a burst of concurrent calls is the quickest way
- * to meet a rate limit.
+ * The model's crop for every size of this poster: proposed per shape,
+ * averaged into one frame, reviewed by a second model. Null when there is no
+ * probe yet or Gemini is unavailable — the renderer then cuts the geometric
+ * crop, and the poster can be re-cropped later.
  */
-async function reframeSizes(
-  job: PosterJob,
-): Promise<PosterJob["aiCrops"]> {
-  if (!job.probe) return {};
-
-  const image = jobAsset(job.batchId, job.id, MASTER_FILE);
-  const source = { width: job.probe.width, height: job.probe.height };
-  const sourceAspect = source.width / source.height;
-  const orientation = printOrientation(job);
-
-  const out: NonNullable<PosterJob["aiCrops"]> = {};
-  const byAspect = new Map<string, { rect: NormRect; reason: string }>();
-
-  for (const size of sizesFor(job.kind)) {
-    const targetAspect = cropAspectFor(size.id, job.kind, orientation);
-    if (!needsReframe(sourceAspect, targetAspect)) continue;
-
-    const key = targetAspect.toFixed(3);
-    let answer = byAspect.get(key);
-
-    if (!answer) {
-      const result = await reframeForAspect({
-        image,
-        sourceName: job.sourceName,
-        targetAspect,
-        label: size.label,
-      });
-      if (!result) continue;
-      // The model's box is approximately the right shape; the renderer needs
-      // it exact or the output is letterboxed.
-      answer = {
-        rect: conformToAspect(result.rect, targetAspect, source),
-        reason: result.reason,
-      };
-      byAspect.set(key, answer);
-    }
-
-    out[size.id] = answer;
-  }
-
-  return out;
+export async function cropWithAi(job: PosterJob): Promise<PosterJob["aiCrop"]> {
+  if (!job.probe) return null;
+  return aiCropFor({
+    master: jobAsset(job.batchId, job.id, MASTER_FILE),
+    source: { width: job.probe.width, height: job.probe.height },
+    kind: job.kind,
+    sizes: sizesFor(job.kind),
+    aspectOf: (sizeId) => cropTargetAspect(job, sizeId),
+    focal: job.focal,
+    sourceName: job.sourceName,
+  });
 }
 
 /**

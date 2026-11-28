@@ -5,6 +5,7 @@ import { DeleteBatch } from "@/components/delete-batch";
 import { DriveQueuePanel } from "@/components/drive-queue-panel";
 import { JobGrid } from "@/components/job-grid";
 import { PublishButton } from "@/components/publish-button";
+import { RecropButton } from "@/components/recrop-button";
 import { RegenerateButtons } from "@/components/regenerate-buttons";
 import { RunButton } from "@/components/run-button";
 import { Badge, BackLink, PageHeader, Section } from "@/components/ui";
@@ -115,7 +116,14 @@ export default async function BatchPage(
         className="mt-8"
         action={
           jobs.some((job) => job.metadata) ? (
-            <RegenerateButtons batchId={batch.id} />
+            <RegenerateButtons
+              batchId={batch.id}
+              extra={
+                jobs.some((job) => job.probe && hasReached(job.stage, "upscaled")) ? (
+                  <RecropButton batchId={batch.id} />
+                ) : null
+              }
+            />
           ) : null
         }
       >

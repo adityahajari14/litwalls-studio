@@ -1,3 +1,4 @@
+import { MIN_FRAME_SCALE } from "@/lib/image/crop-rect";
 import {
   deleteJob,
   readBatch,
@@ -171,6 +172,24 @@ export async function PATCH(
         }
       }
       next.cropOverrides = overrides;
+    }
+
+    // The shared crop every linked size follows. Null resets to the AI's.
+    if (body.cropFrame === null) {
+      next.cropFrame = null;
+    } else if (body.cropFrame && typeof body.cropFrame === "object") {
+      const f = body.cropFrame as Record<string, unknown>;
+      if (
+        [f.cx, f.cy, f.scale].every(
+          (n) => typeof n === "number" && Number.isFinite(n),
+        )
+      ) {
+        next.cropFrame = {
+          cx: Math.min(1, Math.max(0, f.cx as number)),
+          cy: Math.min(1, Math.max(0, f.cy as number)),
+          scale: Math.min(1, Math.max(MIN_FRAME_SCALE, f.scale as number)),
+        };
+      }
     }
 
     if (

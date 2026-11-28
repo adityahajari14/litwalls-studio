@@ -62,6 +62,50 @@ export type Category = {
  */
 export type NormRect = { x: number; y: number; width: number; height: number };
 
+/**
+ * One crop, shared by every size that is LINKED to it.
+ *
+ * The sizes are different shapes (A-series is 1:√2, 13×19 prints at
+ * 12.5:18.5), so a single rect cannot serve them all. A frame says where the
+ * crop is centred and how far in it zooms; each size then cuts the largest
+ * window of its own shape, scaled by `scale`, around that centre. Moving the
+ * crop on one linked size therefore moves it on all of them.
+ */
+export type CropFrame = {
+  /** Centre of the crop, normalized 0..1 against the source. */
+  cx: number;
+  cy: number;
+  /**
+   * 1 = the largest window of the size's shape that fits the source; 0.8 =
+   * that window shrunk to 80% on each edge. Below 1 costs print resolution.
+   */
+  scale: number;
+};
+
+/**
+ * How the second model judged the first model's crop.
+ *
+ *   approved   — passed review as proposed;
+ *   corrected  — the reviewer rejected it and its fix then passed;
+ *   flagged    — still rejected after every round: a human should look;
+ *   unreviewed — the reviewer could not be reached, so nobody checked it.
+ */
+export type CropReviewStatus = "approved" | "corrected" | "flagged" | "unreviewed";
+
+export type AiCrop = {
+  frame: CropFrame;
+  /** The proposer's one-line reason for the crop. */
+  reason: string;
+  review: {
+    status: CropReviewStatus;
+    /** How many review passes ran. */
+    rounds: number;
+    /** The reviewer's last word: what it checked, or what is still wrong. */
+    notes: string;
+  };
+  at: number;
+};
+
 export type JobStage =
   | "ingested"
   | "probed"
@@ -277,9 +321,43 @@ export type ProductImageRef =
 
 export type DriveRefs = {
   folderId: string;
-  /** relPath → Drive file id. Presence means uploaded, so skip. */
+  /** relPath → Drive file id. Presence means uploaded. */
   files: Record<string, string>;
+  /**
+   * key → the sha256 of the rendered print file (`RenderedAsset.sha256`)
+   * that the Drive copy was made from. When the poster is re-cropped the
+   * asset's hash changes, the two disagree, and the Drive file is replaced in
+   * place. A key with no hash (filed before this existed) counts as current.
+   */
+  hashes?: Record<string, string>;
 };
+
+/**
+ * Before a poster's print files are re-rendered: record, for every Drive copy
+ * with no hash yet, the hash of the asset it was made from. Without this a
+ * poster filed before hashes existed could never be seen as stale — its
+ * missing hash reads as "current" forever.
+ */
+export function pinDriveHashes(
+  job: Pick<PosterJob, "sourceRelPath" | "assets" | "drive">,
+): DriveRefs | null {
+  if (!job.drive) return null;
+  const hashes = { ...(job.drive.hashes ?? {}) };
+  for (const { key, asset } of driveFileKeys(job).prints) {
+    if (job.drive.files[key] && hashes[key] === undefined) hashes[key] = asset.sha256;
+  }
+  return { ...job.drive, hashes };
+}
+
+/** Whether the Drive copy of one print file is out of date with its asset. */
+export function driveFileStale(
+  drive: Pick<DriveRefs, "hashes"> | null | undefined,
+  key: string,
+  asset: Pick<RenderedAsset, "sha256">,
+): boolean {
+  const uploaded = drive?.hashes?.[key];
+  return uploaded !== undefined && uploaded !== asset.sha256;
+}
 
 /**
  * The keys in `DriveRefs.files` a fully filed poster has: the original, plus
@@ -310,7 +388,12 @@ export function driveFiled(
   const files = job.drive?.files;
   if (!files || job.assets.length === 0) return false;
   const { original, prints } = driveFileKeys(job);
-  return Boolean(files[original]) && prints.every((p) => Boolean(files[p.key]));
+  return (
+    Boolean(files[original]) &&
+    prints.every(
+      (p) => Boolean(files[p.key]) && !driveFileStale(job.drive, p.key, p.asset),
+    )
+  );
 }
 
 /**
@@ -372,15 +455,28 @@ export type PosterJob = {
   probe: ProbeResult | null;
   metadata: AiMetadata | null;
   focal: FocalPoint | null;
-  /** A size present here wins over the focal-derived crop, permanently. */
+  /**
+   * Sizes a human has UNLINKED from the shared crop, each with its own rect.
+   * A size present here ignores `cropFrame` and `aiCrop` entirely.
+   */
   cropOverrides: Partial<Record<SizeId, NormRect>>;
   /**
-   * Model-chosen crops for sizes whose shape differs sharply from the source.
+   * A human's adjustment of the shared crop, applied to every linked size.
+   * Wins over `aiCrop`; null/absent means "use the AI's crop".
+   */
+  cropFrame?: CropFrame | null;
+  /**
+   * The model's crop — proposed per shape, averaged into one frame, then
+   * checked (and if need be corrected) by a second model. Null when Gemini
+   * was unavailable; absent on posters analysed before this existed.
    *
-   * Distinct from `cropOverrides`, which is a human's decision: these are
-   * suggestions the renderer uses when nothing better exists, and a human edit
-   * still wins. Kept separate so "reset to auto" returns to the AI crop rather
-   * than to a centred one.
+   * Distinct from `cropFrame`, which is a human's decision, so "reset to
+   * auto" returns here rather than to a centred crop.
+   */
+  aiCrop?: AiCrop | null;
+  /**
+   * LEGACY: per-size crops from the old reframe step. Still honoured for
+   * posters analysed before `aiCrop` existed, until they are re-cropped.
    */
   aiCrops?: Partial<Record<SizeId, { rect: NormRect; reason: string }>>;
   /**

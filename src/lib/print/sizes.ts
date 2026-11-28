@@ -30,16 +30,21 @@ const MIRRORED_SIZES = [
  * adding it there would put it on the custom page too, offering customers a
  * size we only stock for our own catalogue.
  *
- * 13" × 19" at 250dpi = 3250 × 4750.
+ * Sold as 13" × 19" — the sheet — but the artwork is printed at 12.5" × 18.5",
+ * half an inch smaller each way, so the file is cut to THAT shape and size.
+ * The label stays "13 × 19" because it is the Shopify variant name every
+ * existing product already uses; renaming it would orphan their variants.
+ *
+ * 12.5" × 18.5" at 250dpi = 3125 × 4625.
  */
 const SUPER_B = {
   id: "13x19",
   label: '13" × 19"',
-  mm: "330 × 483 mm",
-  widthMm: 330,
-  heightMm: 483,
-  minWidth: 3250,
-  minHeight: 4750,
+  mm: "318 × 470 mm",
+  widthMm: 317.5,
+  heightMm: 469.9,
+  minWidth: 3125,
+  minHeight: 4625,
 } as const;
 
 export const SIZES = [...MIRRORED_SIZES, SUPER_B] as const;

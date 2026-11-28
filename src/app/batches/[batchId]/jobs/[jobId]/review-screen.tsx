@@ -18,7 +18,9 @@ import {
   Segmented,
   Textarea,
 } from "@/components/ui";
+import { frameFromRect, rectFromFrame } from "@/lib/image/crop-rect";
 import { categoriesFor, isAutoBatch } from "@/lib/print/categories";
+import { cropTargetAspect, resolveCrop } from "@/lib/print/crop-plan";
 import { effectiveGallery } from "@/lib/print/gallery";
 import {
   missingTags,
@@ -34,6 +36,7 @@ import { driveFiled } from "@/lib/print/types";
 import type {
   Batch,
   Category,
+  CropFrame,
   MockupRotation,
   NormRect,
   PosterJob,
@@ -72,6 +75,10 @@ export function ReviewScreen({
   // Local edits, applied on save. Kept apart from `job` so an unsaved crop
   // drag never looks persisted when it is not.
   const [crops, setCrops] = useState(job.cropOverrides);
+  // The shared crop every LINKED size follows; null = the AI's crop.
+  const [cropFrame, setCropFrame] = useState<CropFrame | null>(
+    job.cropFrame ?? null,
+  );
   const [subject, setSubject] = useState(job.metadata?.subject ?? "");
   const [subtitle, setSubtitle] = useState(job.metadata?.subtitle ?? "");
   const [tags, setTags] = useState((job.metadata?.tags ?? []).join(", "));
@@ -147,6 +154,7 @@ export function ReviewScreen({
         description,
       },
       cropOverrides: crops,
+      cropFrame,
       categoryIds,
       selectedTemplateIds: selected,
       images,
@@ -158,6 +166,7 @@ export function ReviewScreen({
       altText,
       description,
       crops,
+      cropFrame,
       categoryIds,
       selected,
       images,
@@ -242,6 +251,108 @@ export function ReviewScreen({
         setRenderVersion((v) => v + 1);
         setMessage("Re-rendered");
       }
+    } catch (cause) {
+      setMessage(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /**
+   * Throw the crop away and ask the AI again — propose, average across sizes,
+   * review. Replaces any hand-placed crop, which is why it asks first.
+   */
+  async function recrop() {
+    if (
+      !confirm(
+        "Re-crop this poster with the AI?\n\nA new crop is proposed for every size, " +
+          "checked by a second model, and the poster is re-rendered. Any crop you " +
+          "placed by hand is replaced.",
+      )
+    ) {
+      return;
+    }
+    setBusy("recrop");
+    setMessage(null);
+    try {
+      const response = await fetch(
+        `/api/batches/${job.batchId}/jobs/${job.id}/recrop`,
+        { method: "POST" },
+      );
+      const result = (await response.json().catch(() => null)) as {
+        job?: PosterJob;
+        error?: string;
+      } | null;
+      if (!response.ok || !result?.job) {
+        setMessage(result?.error ?? `Re-crop failed (HTTP ${response.status}).`);
+        return;
+      }
+      setJob(result.job);
+      setCrops(result.job.cropOverrides);
+      setCropFrame(result.job.cropFrame ?? null);
+      setRenderVersion((v) => v + 1);
+      const review = result.job.aiCrop?.review;
+      setMessage(
+        review?.status === "flagged"
+          ? `Re-cropped — the reviewer is still unhappy: ${review.notes}`
+          : "Re-cropped",
+      );
+    } catch (cause) {
+      setMessage(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /** Ask Gemini for a new title (subject + subtitle) or description. */
+  async function regenerate(field: "title" | "description") {
+    if (
+      field === "title" &&
+      job.shopify?.productId &&
+      !confirm(
+        "This poster is already on Shopify.\n\nThe new title goes live when you " +
+          "republish, and if the subject changes it gets that subject's next free " +
+          "number. Continue?",
+      )
+    ) {
+      return;
+    }
+    setBusy(`regen-${field}`);
+    setMessage(null);
+    try {
+      const response = await fetch(`/api/batches/${job.batchId}/regenerate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ field, jobIds: [job.id], includePublished: true }),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result) {
+        setMessage(result?.error ?? "Could not regenerate.");
+        return;
+      }
+      if (result.failed) {
+        setMessage(result.failures?.[0] ?? "Gemini did not answer.");
+        return;
+      }
+      const fresh = (result.jobs as PosterJob[] | undefined)?.find(
+        (j) => j.id === job.id,
+      );
+      if (!fresh?.metadata) {
+        setMessage("Nothing to regenerate — run the batch first.");
+        return;
+      }
+      setJob(fresh);
+      if (field === "title") {
+        setSubject(fresh.metadata.subject);
+        setSubtitle(fresh.metadata.subtitle ?? "");
+      } else {
+        setDescription(fresh.metadata.description);
+      }
+      setMessage(
+        field === "title"
+          ? `New title: ${fresh.metadata.subject}`
+          : "New description written",
+      );
     } catch (cause) {
       setMessage(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -379,7 +490,53 @@ export function ReviewScreen({
   }
 
   const lowRes = job.assets.some((a) => a.sizeId === sizeId && a.lowRes);
-  const aiCrop = job.aiCrops?.[sizeId];
+  // The crop as it stands in this form — unsaved drags included — resolved by
+  // the same function the renderer uses.
+  const cropState = { ...job, cropOverrides: crops, cropFrame };
+  const resolved = resolveCrop(cropState, sizeId, source);
+  const aspect = cropTargetAspect(job, sizeId);
+  const linked = !crops[sizeId];
+  const currentFrame = linked
+    ? (cropFrame ?? job.aiCrop?.frame ?? frameFromRect(resolved.rect, source, aspect))
+    : frameFromRect(resolved.rect, source, aspect);
+  const aiReview = job.aiCrop?.review;
+
+  /**
+   * A drag on the editor. On a linked size it moves the SHARED crop, so every
+   * linked size follows; on an unlinked size it moves only that size.
+   *
+   * Only the axis that actually moved is taken from the rect. The other one
+   * may be pinned against the image edge for THIS shape while another shape
+   * still has room — copying it across would snap the others back to centre.
+   */
+  function moveCrop(rect: NormRect) {
+    if (!linked) {
+      setCrops({ ...crops, [sizeId]: rect });
+      return;
+    }
+    const before = resolved.rect;
+    setCropFrame({
+      cx: Math.abs(rect.x - before.x) > 1e-9 ? rect.x + rect.width / 2 : currentFrame.cx,
+      cy: Math.abs(rect.y - before.y) > 1e-9 ? rect.y + rect.height / 2 : currentFrame.cy,
+      scale: currentFrame.scale,
+    });
+  }
+
+  function zoomCrop(scale: number) {
+    const frame = { ...currentFrame, scale };
+    if (linked) setCropFrame(frame);
+    else setCrops({ ...crops, [sizeId]: rectFromFrame(frame, source, aspect) });
+  }
+
+  function unlinkSize() {
+    setCrops({ ...crops, [sizeId]: resolved.rect });
+  }
+
+  function linkSize() {
+    const next = { ...crops };
+    delete next[sizeId];
+    setCrops(next);
+  }
   const published = Boolean(job.shopify?.productId);
 
   return (
@@ -479,33 +636,59 @@ export function ReviewScreen({
           <Section
             title="Crop"
             action={
-              <span className="flex items-center gap-2">
+              <span className="flex flex-wrap items-center justify-end gap-2">
                 {lowRes ? <Badge tone="danger">below 250dpi</Badge> : null}
-                {aiCrop && !crops[sizeId] ? (
-                  <Badge tone="accent" title={aiCrop.reason}>
-                    AI reframed
-                  </Badge>
-                ) : null}
-                {crops[sizeId] ? (
+                <CropSourceBadge
+                  source={resolved.source}
+                  review={aiReview}
+                  reason={job.aiCrop?.reason}
+                />
+                {linked && cropFrame ? (
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => {
-                      const next = { ...crops };
-                      delete next[sizeId];
-                      setCrops(next);
-                    }}
+                    onClick={() => setCropFrame(null)}
+                    title="Drop your adjustment and go back to the AI's crop, on every linked size"
                   >
-                    Reset to auto
+                    Reset to AI
                   </Button>
                 ) : null}
+                {linked ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={unlinkSize}
+                    title="Give this size its own crop, independent of the others"
+                  >
+                    Unlink this size
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={linkSize}
+                    title="Drop this size's own crop and follow the shared one again"
+                  >
+                    Link to all sizes
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  onClick={recrop}
+                  disabled={busy !== null || !job.probe}
+                  title="Ask the AI for a fresh crop at every size, checked by a second model"
+                >
+                  {busy === "recrop" ? "Re-cropping…" : "Re-crop with AI"}
+                </Button>
                 <Segmented
                   size="sm"
                   value={sizeId}
                   onChange={setSizeId}
                   options={sizesFor(job.kind).map((s) => ({
                     value: s.id,
-                    label: s.label,
+                    // Marks sizes with their own crop, so it is visible
+                    // without clicking through each one.
+                    label: crops[s.id] ? `${s.label} · own` : s.label,
                   }))}
                 />
               </span>
@@ -515,18 +698,48 @@ export function ReviewScreen({
               <CropEditor
                 imageUrl={assetUrl("master.png")}
                 source={source}
-                sizeId={sizeId}
                 kind={job.kind}
                 focal={job.focal}
-                value={crops[sizeId] ?? null}
-                onChange={(rect: NormRect) =>
-                  setCrops({ ...crops, [sizeId]: rect })
-                }
+                rect={resolved.rect}
+                onChange={moveCrop}
               />
             </Card>
+            <label className="mt-2 flex items-center gap-2 text-xs text-ink-500">
+              <span className="w-10">Zoom</span>
+              <input
+                type="range"
+                min={0.5}
+                max={1}
+                step={0.01}
+                value={currentFrame.scale}
+                onChange={(e) => zoomCrop(Number(e.target.value))}
+                className="w-48 accent-[var(--color-accent-600)]"
+              />
+              <span className="tnum w-10 text-ink-400">
+                {Math.round(currentFrame.scale * 100)}%
+              </span>
+              {currentFrame.scale < 0.999 ? (
+                <button
+                  type="button"
+                  onClick={() => zoomCrop(1)}
+                  className="text-ink-400 underline hover:text-ink-700"
+                >
+                  full
+                </button>
+              ) : null}
+            </label>
+            {aiReview && resolved.source === "ai" && aiReview.notes ? (
+              <p className="mt-1 text-xs text-ink-500">
+                <span className="text-ink-400">Reviewer:</span> {aiReview.notes}
+              </p>
+            ) : null}
             <p className="mt-2 text-xs text-ink-400">
               Drag to reposition; the box is locked to this size&rsquo;s aspect
-              ratio.
+              ratio.{" "}
+              {linked
+                ? "Linked: moving it moves every linked size."
+                : "Unlinked: this size has its own crop."}{" "}
+              Save &amp; re-render to apply.
               {job.kind === "split3"
                 ? " Vertical lines mark where the three panels divide."
                 : ""}
@@ -582,7 +795,20 @@ export function ReviewScreen({
 
         {/* ── Right: metadata, gallery, prices ────────────────────────── */}
         <div className="space-y-6">
-          <Section title="Product title">
+          <Section
+            title="Product title"
+            action={
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => void regenerate("title")}
+                disabled={busy !== null || !job.metadata}
+                title="Ask Gemini for a new subject and subtitle"
+              >
+                {busy === "regen-title" ? "Regenerating…" : "↻ Regenerate"}
+              </Button>
+            }
+          >
             <div className="space-y-2.5">
               <Field label="Subject">
                 <Input
@@ -718,7 +944,20 @@ export function ReviewScreen({
             />
           </Section>
 
-          <Section title="Description">
+          <Section
+            title="Description"
+            action={
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => void regenerate("description")}
+                disabled={busy !== null || !job.metadata}
+                title="Ask Gemini for a new description"
+              >
+                {busy === "regen-description" ? "Regenerating…" : "↻ Regenerate"}
+              </Button>
+            }
+          >
             <Textarea
               value={description}
               onChange={(e) => setDescription(e.target.value)}
@@ -826,4 +1065,48 @@ export function ReviewScreen({
       </div>
     </main>
   );
+}
+
+/** Where the crop on screen came from, and what the reviewer made of it. */
+function CropSourceBadge({
+  source,
+  review,
+  reason,
+}: {
+  source: ReturnType<typeof resolveCrop>["source"];
+  review: NonNullable<PosterJob["aiCrop"]>["review"] | undefined;
+  reason: string | undefined;
+}) {
+  if (source === "unlinked") return <Badge tone="neutral">own crop</Badge>;
+  if (source === "manual") return <Badge tone="neutral">adjusted</Badge>;
+  if (source === "legacy") {
+    return (
+      <Badge
+        tone="neutral"
+        title="Cropped by the old per-size AI. Re-crop for a reviewed crop shared by every size."
+      >
+        old AI crop
+      </Badge>
+    );
+  }
+  if (source === "auto") {
+    return (
+      <Badge tone="neutral" title="No AI crop yet — centred on the subject.">
+        auto
+      </Badge>
+    );
+  }
+  const title = [reason, review?.notes && `Reviewer: ${review.notes}`]
+    .filter(Boolean)
+    .join("\n");
+  switch (review?.status) {
+    case "approved":
+      return <Badge tone="ok" title={title}>AI crop · reviewed ✓</Badge>;
+    case "corrected":
+      return <Badge tone="ok" title={title}>AI crop · fixed by reviewer</Badge>;
+    case "flagged":
+      return <Badge tone="danger" title={title}>AI crop · check it</Badge>;
+    default:
+      return <Badge tone="warn" title={title}>AI crop · unreviewed</Badge>;
+  }
 }

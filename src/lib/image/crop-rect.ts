@@ -1,4 +1,4 @@
-import type { NormRect, Pt } from "@/lib/print/types";
+import type { CropFrame, NormRect, Pt } from "@/lib/print/types";
 
 /**
  * Working out where to crop.
@@ -23,7 +23,7 @@ function clamp(value: number, min: number, max: number): number {
  * One of the two dimensions is always 1 — you can never do better than using
  * the whole of the constraining edge.
  */
-function maxRectSize(
+export function maxRectSize(
   sourceAspect: number,
   targetAspect: number,
 ): { width: number; height: number } {
@@ -144,4 +144,155 @@ export function isValidRect(rect: NormRect): boolean {
     rect.x + rect.width <= 1 + 1e-9 &&
     rect.y + rect.height <= 1 + 1e-9
   );
+}
+
+/**
+ * The smallest zoom a frame may use. Below this a crop throws away so much of
+ * the master that the print goes soft, and it is almost always a model
+ * mistaking "the subject" for "the picture".
+ */
+export const MIN_FRAME_SCALE = 0.5;
+
+/**
+ * The rect a frame cuts for one shape: the largest window of `targetAspect`
+ * that fits, shrunk by `scale`, centred on the frame and slid back inside the
+ * image if it would hang off an edge.
+ */
+export function rectFromFrame(
+  frame: CropFrame,
+  source: { width: number; height: number },
+  targetAspect: number,
+): NormRect {
+  const max = maxRectSize(source.width / source.height, targetAspect);
+  const scale = clamp(frame.scale, MIN_FRAME_SCALE, 1);
+  const width = max.width * scale;
+  const height = max.height * scale;
+  return {
+    x: clamp(frame.cx - width / 2, 0, 1 - width),
+    y: clamp(frame.cy - height / 2, 0, 1 - height),
+    width,
+    height,
+  };
+}
+
+/**
+ * The frame a rect of `targetAspect` represents — the inverse of
+ * `rectFromFrame`, so a crop dragged on one size can be carried to the rest.
+ */
+export function frameFromRect(
+  rect: NormRect,
+  source: { width: number; height: number },
+  targetAspect: number,
+): CropFrame {
+  const max = maxRectSize(source.width / source.height, targetAspect);
+  // Both ratios agree for a rect of exactly this aspect; averaging them keeps
+  // a rect that is a hair off from favouring one edge.
+  const scale = (rect.width / max.width + rect.height / max.height) / 2;
+  return {
+    cx: rect.x + rect.width / 2,
+    cy: rect.y + rect.height / 2,
+    scale: clamp(scale, MIN_FRAME_SCALE, 1),
+  };
+}
+
+/**
+ * Adjust a frame so its rect for `targetAspect` contains `subject` — zooming
+ * out first, then sliding — as far as the image allows.
+ *
+ * A model asked to "keep the whole car" will still sometimes return a box
+ * that clips both wings. Checking that against the subject box it found
+ * earlier is cheap and does not depend on a second model being reachable.
+ *
+ * Mirrors `cropRectFor`: an axis where the subject cannot fit even at full
+ * size is left alone, since sliding there only trades one cut for another.
+ * Position is only changed on an axis that actually had to move, so a frame
+ * pinned against an edge for one shape keeps its value for the others.
+ */
+export function frameContaining(
+  frame: CropFrame,
+  subject: NormRect,
+  source: { width: number; height: number },
+  targetAspect: number,
+): CropFrame {
+  const max = maxRectSize(source.width / source.height, targetAspect);
+  const needed = Math.min(
+    1,
+    Math.max(subject.width / max.width, subject.height / max.height),
+  );
+  const scale = clamp(Math.max(frame.scale, needed), MIN_FRAME_SCALE, 1);
+  const rect = rectFromFrame({ ...frame, scale }, source, targetAspect);
+
+  let { x, y } = rect;
+  if (subject.width <= rect.width + 1e-9) {
+    if (subject.x < x) x = subject.x;
+    if (subject.x + subject.width > x + rect.width) {
+      x = subject.x + subject.width - rect.width;
+    }
+  }
+  if (subject.height <= rect.height + 1e-9) {
+    if (subject.y < y) y = subject.y;
+    if (subject.y + subject.height > y + rect.height) {
+      y = subject.y + subject.height - rect.height;
+    }
+  }
+
+  return {
+    cx: Math.abs(x - rect.x) > 1e-9 ? x + rect.width / 2 : frame.cx,
+    cy: Math.abs(y - rect.y) > 1e-9 ? y + rect.height / 2 : frame.cy,
+    scale,
+  };
+}
+
+/** The mean of several frames: one crop that every size can share. */
+export function averageFrames(frames: readonly CropFrame[]): CropFrame | null {
+  if (frames.length === 0) return null;
+  const sum = frames.reduce(
+    (acc, f) => ({ cx: acc.cx + f.cx, cy: acc.cy + f.cy, scale: acc.scale + f.scale }),
+    { cx: 0, cy: 0, scale: 0 },
+  );
+  return {
+    cx: sum.cx / frames.length,
+    cy: sum.cy / frames.length,
+    scale: clamp(sum.scale / frames.length, MIN_FRAME_SCALE, 1),
+  };
+}
+
+/**
+ * Force a rect to an exact aspect ratio, keeping its centre.
+ *
+ * A model returns a box that is approximately the right shape; the renderer
+ * needs it exact, or the output is stretched. Shrinking to fit rather than
+ * growing guarantees the result still lies inside the image.
+ */
+export function conformToAspect(
+  rect: NormRect,
+  targetAspect: number,
+  source: { width: number; height: number },
+): NormRect {
+  // Aspect is measured in PIXELS, so a rect in normalized space has to be
+  // scaled by the source dimensions before comparing.
+  const pxWidth = rect.width * source.width;
+  const pxHeight = rect.height * source.height;
+  const current = pxWidth / pxHeight;
+
+  let width = rect.width;
+  let height = rect.height;
+
+  if (current > targetAspect) {
+    width = (pxHeight * targetAspect) / source.width;
+  } else {
+    height = pxWidth / targetAspect / source.height;
+  }
+
+  width = Math.min(width, 1);
+  height = Math.min(height, 1);
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+
+  return {
+    x: clamp(cx - width / 2, 0, Math.max(0, 1 - width)),
+    y: clamp(cy - height / 2, 0, Math.max(0, 1 - height)),
+    width,
+    height,
+  };
 }

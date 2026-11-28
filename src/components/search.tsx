@@ -32,8 +32,14 @@ export function Search() {
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
-  const [jobs, setJobs] = useState<JobHit[]>([]);
-  const [published, setPublished] = useState<PublishedHit[]>([]);
+  // Tagged with the query they answer, so results for an older query are
+  // never shown for the current one — and nothing has to be cleared when the
+  // query changes.
+  const [results, setResults] = useState<{
+    needle: string;
+    jobs: JobHit[];
+    published: PublishedHit[];
+  } | null>(null);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -50,26 +56,30 @@ export function Search() {
 
   useEffect(() => {
     const needle = query.trim();
-    if (needle.length < 2) {
-      setJobs([]);
-      setPublished([]);
-      return;
-    }
+    if (needle.length < 2) return;
 
     // Debounced: every keystroke otherwise walks every batch directory on disk.
     const timer = setTimeout(() => {
       void fetch(`/api/search?q=${encodeURIComponent(needle)}`)
         .then((response) => response.json())
-        .then((body) => {
-          setJobs(body.jobs ?? []);
-          setPublished(body.published ?? []);
-        })
-        .catch(() => undefined);
+        .then((body) =>
+          setResults({
+            needle,
+            jobs: body.jobs ?? [],
+            published: body.published ?? [],
+          }),
+        )
+        // A failed search reads as "no matches" rather than searching forever.
+        .catch(() => setResults({ needle, jobs: [], published: [] }));
     }, 180);
 
     return () => clearTimeout(timer);
   }, [query]);
 
+  const needle = query.trim();
+  const current = results?.needle === needle ? results : null;
+  const jobs = current?.jobs ?? [];
+  const published = current?.published ?? [];
   const hasResults = jobs.length > 0 || published.length > 0;
 
   return (
@@ -90,9 +100,11 @@ export function Search() {
         className="h-8 w-44 rounded-lg border border-paper-300 bg-paper-100 px-2.5 text-sm text-ink-900 placeholder:text-ink-400 transition-all focus:w-64 focus:border-accent-500 focus:outline-none lg:w-56 lg:focus:w-72"
       />
 
-      {open && query.trim().length >= 2 ? (
+      {open && needle.length >= 2 ? (
         <div className="animate-pop-in absolute right-0 top-10 z-40 max-h-[60vh] w-80 origin-top-right overflow-auto rounded-xl border border-paper-300 bg-paper-100 p-1.5 shadow-[--shadow-pop]">
-          {!hasResults ? (
+          {!current ? (
+            <p className="px-2.5 py-3 text-sm text-ink-400">Searching…</p>
+          ) : !hasResults ? (
             <p className="px-2.5 py-3 text-sm text-ink-400">No matches.</p>
           ) : null}
 
