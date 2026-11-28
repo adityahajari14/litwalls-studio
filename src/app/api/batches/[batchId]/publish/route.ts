@@ -214,6 +214,13 @@ async function publishBatch(
         await updateJob(batchId, job.id, (current) => ({
           ...current,
           shopify: result.value,
+          // A NEW product (the old one was deleted in Shopify) has no Drive
+          // link yet, whatever the old one had. Forget the old link so the
+          // Drive queue writes it onto this product, instead of reading the
+          // poster as already linked and skipping it.
+          ...(current.shopify?.productId !== result.value.productId
+            ? { driveLinkedFolderId: null }
+            : {}),
           stage: "published",
           status: { kind: "done" },
         }));

@@ -294,9 +294,14 @@ async function linkProduct(
   try {
     await setDriveLink(productId, folderId);
   } catch (cause) {
-    return `Filed to Drive, but could not add the folder link to the Shopify product: ${
-      cause instanceof Error ? cause.message : String(cause)
-    }`;
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    // Shopify's way of saying the product id points at nothing: it was
+    // deleted in the admin. Nothing to retry until the poster is republished,
+    // which creates a new product and queues this link again.
+    if (/owner does not exist/i.test(detail)) {
+      return "Files are on Drive, but this poster's Shopify product was deleted. Republish it and the Drive link is added to the new product automatically.";
+    }
+    return `Filed to Drive, but could not add the folder link to the Shopify product: ${detail}`;
   }
   await updateJob(batchId, jobId, (current) => ({
     ...current,
