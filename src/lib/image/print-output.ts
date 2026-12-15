@@ -32,7 +32,7 @@ import type { Sharp } from "sharp";
  * edges that look worse on paper than the softness it was meant to fix, and
  * unlike a screen there is no undoing it once printed.
  */
-const SHARPEN = { sigma: 0.7, m1: 0.4, m2: 0.9 } as const;
+export const PRINT_SHARPEN = { sigma: 0.7, m1: 0.4, m2: 0.9 } as const;
 
 /**
  * Finish a print file: sharpen, tag the real print density, keep the colour
@@ -47,7 +47,7 @@ export function finishPrintFile(
   options: { density: number; sharpen?: boolean },
 ): Sharp {
   const sharpened =
-    options.sharpen === false ? pipeline : pipeline.sharpen(SHARPEN);
+    options.sharpen === false ? pipeline : pipeline.sharpen(PRINT_SHARPEN);
 
   // The density MUST be the file's real one, computed from its pixels against
   // its physical size — see printDpi(). A flat constant tells the printer the

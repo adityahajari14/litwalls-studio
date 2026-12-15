@@ -1,0 +1,471 @@
+import "server-only";
+
+import { join } from "node:path";
+
+import { driveConnected } from "@/lib/drive/auth";
+import { ensureFolder, findFile, uploadFile } from "@/lib/drive/files";
+import { driveFolderUrl, safeFolderName } from "@/lib/drive/naming";
+import { downloadArtwork } from "@/lib/orders/download";
+import { customItems, numericId } from "@/lib/orders/extract";
+import { finishOrder, ordersRoot, save } from "@/lib/orders/lifecycle";
+import { PHOTO_FORMATS, photoFormatFor } from "@/lib/orders/photo-formats";
+import { poolAbsolutePath, poolRelativePath } from "@/lib/orders/pool-store";
+import { renderOrderPhoto, renderPhotoPrint } from "@/lib/orders/render";
+import { makeSheets, sheetJobState } from "@/lib/orders/sheets";
+import type { PhotoFormatId } from "@/lib/orders/photo-formats";
+import { fetchRecentOrders } from "@/lib/orders/shopify";
+import {
+  clearWorkFiles,
+  listOrders,
+  orderDir,
+  readOrder,
+  writeOrder,
+} from "@/lib/orders/store";
+import type { ItemStatus, OrderItem, OrderStatus, StudioOrder } from "@/lib/orders/types";
+import { stat } from "node:fs/promises";
+
+/**
+ * Checking for orders, and preparing them.
+ *
+ * Nothing here runs by itself: `checkNewOrders` is what the "Check new orders"
+ * button calls. It reads Shopify, records the orders it has not seen, and hands
+ * the waiting ones to a single worker that prepares them one at a time (the
+ * upscaler uses the one GPU, so more at once would only queue).
+ */
+
+type Queue = { waiting: string[]; running: string | null; draining: boolean };
+
+const holder = globalThis as typeof globalThis & { __litwallsOrderQueue?: Queue };
+
+/** Held on globalThis so a hot reload does not start a second worker. */
+function queue(): Queue {
+  holder.__litwallsOrderQueue ??= { waiting: [], running: null, draining: false };
+  return holder.__litwallsOrderQueue;
+}
+
+export function queueStatus() {
+  const state = queue();
+  return { running: state.running, waiting: state.waiting.length };
+}
+
+/** Whether this process is working on, or about to work on, the order. */
+export function isActive(orderId: string): boolean {
+  const state = queue();
+  return state.running === orderId || state.waiting.includes(orderId);
+}
+
+const SHEETS_PREFIX = "sheets:";
+
+/** Queue a sheet-making run for the given print types (all when none). */
+export function enqueueSheets(formats?: PhotoFormatId[]): boolean {
+  const state = queue();
+  const token = `${SHEETS_PREFIX}${formats?.length ? formats.join(",") : "all"}`;
+  if (state.waiting.includes(token) || state.running === token) return false;
+
+  state.waiting.push(token);
+  sheetJobState().error = undefined;
+  void drain();
+  return true;
+}
+
+export function enqueueOrder(orderId: string): void {
+  const state = queue();
+  if (isActive(orderId)) return;
+  state.waiting.push(orderId);
+  void drain();
+}
+
+async function drain(): Promise<void> {
+  const state = queue();
+  if (state.draining) return;
+  state.draining = true;
+
+  try {
+    while (state.waiting.length > 0) {
+      const next = state.waiting.shift()!;
+      state.running = next;
+      try {
+        if (next.startsWith(SHEETS_PREFIX)) {
+          const list = next.slice(SHEETS_PREFIX.length);
+          await makeSheets(list === "all" ? undefined : (list.split(",") as PhotoFormatId[]));
+        } else {
+          await processOrder(next);
+        }
+      } catch (cause) {
+        console.error(`[orders] ${next} failed unexpectedly`, cause);
+        await failOrder(next, cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        state.running = null;
+      }
+    }
+  } finally {
+    state.draining = false;
+  }
+}
+
+async function failOrder(orderId: string, message: string): Promise<void> {
+  const order = await readOrder(orderId);
+  if (!order) return;
+  await writeOrder({ ...order, status: "failed", error: message, activity: undefined });
+}
+
+/* ------------------------------------------------------------------ check */
+
+export type CheckSummary = {
+  /** Orders with custom artwork that Shopify returned. */
+  found: number;
+  /** Of those, how many Studio had not seen before. */
+  added: number;
+  /** Orders handed to the worker. */
+  queued: number;
+  driveConnected: boolean;
+};
+
+/**
+ * Look for orders Studio has not prepared yet, and start on them.
+ *
+ * Only reads Shopify. Orders already known are left exactly as they are —
+ * finished ones are never touched again, and failed ones wait for a Retry.
+ */
+export async function checkNewOrders(): Promise<CheckSummary> {
+  const orders = await fetchRecentOrders();
+
+  let found = 0;
+  let added = 0;
+
+  for (const shopify of orders) {
+    const items = customItems(shopify);
+    if (items.length === 0) continue;
+    found += 1;
+
+    const id = numericId(shopify.id);
+    const known = await readOrder(id);
+    if (known) {
+      await upgradeLegacy(known);
+      continue;
+    }
+
+    const now = Date.now();
+    await writeOrder({
+      id,
+      name: shopify.name,
+      createdAt: shopify.createdAt,
+      items,
+      status: initialStatus(items),
+      markedInShopify: false,
+      seenAt: now,
+      updatedAt: now,
+    });
+    added += 1;
+  }
+
+  const connected = await driveConnected();
+  let queued = 0;
+  if (connected) {
+    for (const order of await listOrders()) {
+      if (order.status === "waiting" && !isActive(order.id)) {
+        enqueueOrder(order.id);
+        queued += 1;
+      }
+    }
+  }
+
+  return { found, added, queued, driveConnected: connected };
+}
+
+/**
+ * Orders recorded before Studio could make photo prints have their retro and
+ * mini lines (and the free-gift pack) parked as "later". Move those back to
+ * "waiting" so the next check picks them up.
+ */
+async function upgradeLegacy(order: StudioOrder): Promise<void> {
+  let changed = false;
+
+  for (const item of order.items) {
+    if (item.kind !== "photo-set" || item.status !== "later") continue;
+
+    const format = photoFormatFor(item.handle, item.sizeLabel);
+    item.format = format;
+    if (format) {
+      item.status = "waiting";
+    } else {
+      item.status = "failed";
+      item.error = `Could not tell which print was bought ("${item.sizeLabel || "none"}").`;
+    }
+    changed = true;
+  }
+
+  if (!changed) return;
+  order.status = initialStatus(order.items);
+  await writeOrder(order);
+}
+
+export function initialStatus(items: OrderItem[]): OrderStatus {
+  if (items.some((item) => item.status === "failed")) return "failed";
+  if (items.some((item) => item.status === "waiting")) return "waiting";
+  if (items.some((item) => item.status === "later")) return "partial";
+  // Nothing to print at all (a free gift with no photos): the worker still has
+  // to file the order and tag it.
+  return "waiting";
+}
+
+/** Put the failed items of an order back in line and queue it again. */
+export async function retryOrder(orderId: string): Promise<boolean> {
+  const order = await readOrder(orderId);
+  if (!order || isActive(orderId)) return false;
+
+  await writeOrder({
+    ...order,
+    status: "waiting",
+    error: undefined,
+    items: order.items.map((item) =>
+      item.status === "failed" && item.photos.length > 0
+        ? { ...item, status: "waiting", error: undefined }
+        : item,
+    ),
+  });
+
+  if (!(await driveConnected())) return false;
+  enqueueOrder(orderId);
+  return true;
+}
+
+/* ---------------------------------------------------------------- process */
+
+/** "Custom Poster - A4", with the copies when there is more than one. */
+export function itemFolderName(item: OrderItem, taken: Set<string>): string {
+  const base = safeFolderName(
+    `${item.title} - ${item.sizeLabel || "no size"}${item.quantity > 1 ? ` x${item.quantity}` : ""}${
+      item.gift ? " (free gift)" : ""
+    }`,
+  );
+  let name = base;
+  for (let n = 2; taken.has(name); n += 1) name = `${base} (${n})`;
+  taken.add(name);
+  return name;
+}
+
+const MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  webp: "image/webp",
+};
+
+/**
+ * Prepare one order: every item that is waiting, then mark the order.
+ *
+ * Safe to run again after a failure. Finished items are skipped, and a file
+ * already on Drive with the same name and size is reused rather than uploaded
+ * twice.
+ */
+export async function processOrder(orderId: string): Promise<void> {
+  const order = await readOrder(orderId);
+  if (!order) return;
+
+  await save(order, { status: "processing", startedAt: Date.now(), error: undefined, activity: "Starting" });
+
+  if (!(await driveConnected())) {
+    await save(order, {
+      status: "waiting",
+      activity: undefined,
+      error: "Google Drive is not connected. Connect it in Settings, then check again.",
+    });
+    return;
+  }
+
+  const root = await ordersRoot();
+  if (!order.driveFolderId) {
+    const folder = await ensureFolder(safeFolderName(order.name), root);
+    if (!folder.ok) throw new Error(folder.error);
+    await save(order, {
+      driveFolderId: folder.value,
+      driveUrl: driveFolderUrl(folder.value),
+    });
+  }
+
+  const taken = new Set<string>();
+  for (const [position, item] of order.items.entries()) {
+    const folderName = itemFolderName(item, taken);
+    if (item.status !== "waiting") continue;
+
+    await save(order);
+    try {
+      item.status = await prepareItem(order, item, position, folderName);
+      item.error = undefined;
+    } catch (cause) {
+      item.status = "failed";
+      item.error = cause instanceof Error ? cause.message : String(cause);
+      console.error(`[orders] ${order.name} ${item.title}: ${item.error}`);
+    }
+    await save(order, { activity: undefined });
+  }
+
+  await clearWorkFiles(order.id);
+  await finishOrder(order);
+}
+
+async function prepareItem(
+  order: StudioOrder,
+  item: OrderItem,
+  position: number,
+  folderName: string,
+): Promise<ItemStatus> {
+  if (item.kind === "photo-set") return preparePhotoSet(order, item, position, folderName);
+
+  if (!item.sizeId) {
+    throw new Error(
+      `Could not tell which size was bought ("${item.sizeLabel || "none"}"). Expected A5, A4 or A3.`,
+    );
+  }
+  if (item.photos.length === 0) throw new Error("This line has no artwork attached.");
+
+  item.warnings = [];
+  if (item.photos.length > 1) {
+    item.warnings.push(`This line has ${item.photos.length} photos; only the first was used.`);
+  }
+  const photo = item.photos[0];
+  const kind = item.kind === "split" ? "split" : "poster";
+
+  const work = join(orderDir(order.id), "work", String(position + 1));
+  const label = `${order.name} ${item.title}`;
+
+  await save(order, { activity: `${item.title}: downloading the photo` });
+  const original = await downloadArtwork(photo.url, work);
+
+  await save(order, { activity: `${item.title}: preparing the ${item.sizeLabel} print` });
+  const rendered = await renderOrderPhoto({
+    sourcePath: original.path,
+    workDir: join(work, "scratch"),
+    outDir: join(work, "out"),
+    sizeId: item.sizeId,
+    kind,
+    crop: photo.crop,
+    label,
+  });
+  item.warnings.push(...rendered.warnings);
+
+  const folder = await ensureFolder(folderName, order.driveFolderId!);
+  if (!folder.ok) throw new Error(folder.error);
+  item.folderId = folder.value;
+
+  const uploads = [
+    { path: original.path, name: `original.${original.ext}`, mime: MIME[original.ext] },
+    ...rendered.files.map((file) => ({ ...file, mime: "image/png" })),
+  ];
+
+  const names: string[] = [];
+  for (const [index, upload] of uploads.entries()) {
+    await save(order, {
+      activity: `${item.title}: uploading ${index + 1} of ${uploads.length} to Drive`,
+    });
+
+    const bytes = (await stat(upload.path)).size;
+    const existing = await findFile(upload.name, folder.value, bytes);
+    if (!existing.ok) throw new Error(existing.error);
+
+    if (!existing.value) {
+      const sent = await uploadFile({
+        localPath: upload.path,
+        name: upload.name,
+        parentId: folder.value,
+        mimeType: upload.mime,
+      });
+      if (!sent.ok) throw new Error(sent.error);
+    }
+    names.push(upload.name);
+  }
+
+  item.files = names;
+  return "done";
+}
+
+/**
+ * A retro or mini set: one bordered print per photo, at true size.
+ *
+ * The prints are not final files. They go to the order's Drive folder (handy
+ * for a reprint) and into the print pool, where the sheet maker puts them on
+ * sheets with other orders' prints. The item is `pooled` until that happens.
+ */
+async function preparePhotoSet(
+  order: StudioOrder,
+  item: OrderItem,
+  position: number,
+  folderName: string,
+): Promise<ItemStatus> {
+  if (!item.format) {
+    throw new Error(`Could not tell which print was bought ("${item.sizeLabel || "none"}").`);
+  }
+  if (item.photos.length === 0) throw new Error("This line has no artwork attached.");
+
+  const format = PHOTO_FORMATS[item.format];
+  const total = item.photos.length;
+
+  item.warnings = [];
+  if (item.expectedPhotos && total !== item.expectedPhotos) {
+    item.warnings.push(
+      `The set should have ${item.expectedPhotos} photos but the order has ${total}.`,
+    );
+  }
+
+  const folder = await ensureFolder(folderName, order.driveFolderId!);
+  if (!folder.ok) throw new Error(folder.error);
+  item.folderId = folder.value;
+
+  const prints: NonNullable<OrderItem["prints"]> = [];
+  const names: string[] = [];
+
+  for (const [slot, photo] of item.photos.entries()) {
+    const number = String(slot + 1).padStart(2, "0");
+    const where = `${item.title}: photo ${slot + 1} of ${total}`;
+    const work = join(orderDir(order.id), "work", String(position + 1), number);
+
+    try {
+      await save(order, { activity: `${where}, downloading` });
+      const original = await downloadArtwork(photo.url, work);
+
+      await save(order, { activity: `${where}, preparing the print` });
+      const relative = poolRelativePath(item.format, order.id, position, photo.index);
+      const outPath = poolAbsolutePath(relative);
+      const rendered = await renderPhotoPrint({
+        sourcePath: original.path,
+        workDir: join(work, "scratch"),
+        outPath,
+        format,
+        crop: photo.crop,
+        label: `${order.name} ${item.title} ${number}`,
+      });
+      item.warnings.push(...rendered.warnings.map((warning) => `Photo ${slot + 1}: ${warning}`));
+
+      const uploads = [
+        { path: original.path, name: `original-${number}.${original.ext}`, mime: MIME[original.ext] },
+        { path: outPath, name: `print-${number}.png`, mime: "image/png" },
+      ];
+      for (const upload of uploads) {
+        await save(order, { activity: `${where}, uploading ${upload.name}` });
+        const bytes = (await stat(upload.path)).size;
+        const existing = await findFile(upload.name, folder.value, bytes);
+        if (!existing.ok) throw new Error(existing.error);
+        if (!existing.value) {
+          const sent = await uploadFile({
+            localPath: upload.path,
+            name: upload.name,
+            parentId: folder.value,
+            mimeType: upload.mime,
+          });
+          if (!sent.ok) throw new Error(sent.error);
+        }
+        names.push(upload.name);
+      }
+
+      prints.push({ index: photo.index, file: relative, copies: item.quantity, sheeted: 0 });
+    } catch (cause) {
+      throw new Error(
+        `Photo ${slot + 1} of ${total}: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    }
+  }
+
+  item.files = names;
+  item.prints = prints;
+  return "pooled";
+}

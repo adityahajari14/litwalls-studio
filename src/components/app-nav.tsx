@@ -22,6 +22,7 @@ const LINK_INSET_PX = 12;
 const LINKS = [
   { href: "/", label: "Batches" },
   { href: "/published", label: "Published" },
+  { href: "/orders", label: "Orders" },
   { href: "/library", label: "Images" },
   { href: "/templates", label: "Mockups" },
   { href: "/settings", label: "Settings" },

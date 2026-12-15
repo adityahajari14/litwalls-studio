@@ -143,49 +143,27 @@ export function planUpscale(source: {
 }
 
 /**
- * Produce `master.png`, resampling upward only when the source is short of the
- * largest size's requirement.
+ * Turn one source image into the master the print files are cut from,
+ * resampling upward only when it is short of what the sizes need.
  *
- * PNG, not JPEG: this is an intermediate that every crop is cut from, and
- * re-encoding lossy at each stage would compound artifacts. Disk is free here.
+ * `worstDpi` is the density at the most demanding size the caller will print,
+ * from the source's pixel count. A batch poster is judged against every size it
+ * will be cut at; a customer's order against the one size they bought.
  *
- * Idempotent — an existing master is left alone, so re-running a batch does
- * not redo the expensive resample.
+ * Not idempotent by itself — `upscale()` skips it when a master exists. The
+ * master is written to `master`, a PNG.
  */
-export async function upscale(job: PosterJob): Promise<ProbeResult> {
-  if (!job.probe) {
-    throw new Error("upscale requires a completed probe");
-  }
-
-  const source = jobAsset(job.batchId, job.id, job.sourceRelPath);
-  const master = jobAsset(job.batchId, job.id, MASTER_FILE);
-
-  try {
-    await access(master);
-    // Already built. Re-read its real dimensions rather than trusting the
-    // recorded ones, in case it was replaced by hand.
-    const metadata = await sharp(master).metadata();
-    if (metadata.width && metadata.height) {
-      const size = { width: metadata.width, height: metadata.height };
-      return {
-        ...job.probe,
-        ...size,
-        dpiBySize: dpiBySize(size, job.kind),
-        coverage: coverageFor(size, job.kind),
-      };
-    }
-  } catch {
-    // Not built yet — the normal path.
-  }
-
+export async function buildMaster(options: {
+  source: string;
+  master: string;
+  width: number;
+  height: number;
+  worstDpi: number;
+  /** Only for the log line. */
+  label: string;
+}): Promise<{ upscaled: boolean }> {
+  const { source, master, width, height, worstDpi, label } = options;
   const started = Date.now();
-  const { width, height } = job.probe;
-
-  // The weakest size decides. Split posters measure per-panel, which
-  // dpiBySize already accounts for.
-  const worstDpi = Math.min(
-    ...sizeIdsFor(job.kind).map((id) => job.probe!.dpiBySize[id]),
-  );
   const oversize = await measureOversize(source);
   const plan = planUpscale({ width, height, worstDpi, oversize });
 
@@ -264,11 +242,66 @@ export async function upscale(job: PosterJob): Promise<ProbeResult> {
     ]);
 
     console.log(
-      `upscale: ${job.sourceName} ${width}x${height}${
+      `upscale: ${label} ${width}x${height}${
         oversize > 1 ? ` (${oversize}x oversized)` : ""
       } -> model ${modelWidth}x${modelHeight} -> ${targetWidth}x${targetHeight} in ${((Date.now() - started) / 1000).toFixed(1)}s`,
     );
   }
+
+  return { upscaled: plan.kind === "model" };
+}
+
+/**
+ * Produce `master.png`, resampling upward only when the source is short of the
+ * largest size's requirement.
+ *
+ * PNG, not JPEG: this is an intermediate that every crop is cut from, and
+ * re-encoding lossy at each stage would compound artifacts. Disk is free here.
+ *
+ * Idempotent — an existing master is left alone, so re-running a batch does
+ * not redo the expensive resample.
+ */
+export async function upscale(job: PosterJob): Promise<ProbeResult> {
+  if (!job.probe) {
+    throw new Error("upscale requires a completed probe");
+  }
+
+  const source = jobAsset(job.batchId, job.id, job.sourceRelPath);
+  const master = jobAsset(job.batchId, job.id, MASTER_FILE);
+
+  try {
+    await access(master);
+    // Already built. Re-read its real dimensions rather than trusting the
+    // recorded ones, in case it was replaced by hand.
+    const metadata = await sharp(master).metadata();
+    if (metadata.width && metadata.height) {
+      const size = { width: metadata.width, height: metadata.height };
+      return {
+        ...job.probe,
+        ...size,
+        dpiBySize: dpiBySize(size, job.kind),
+        coverage: coverageFor(size, job.kind),
+      };
+    }
+  } catch {
+    // Not built yet — the normal path.
+  }
+
+  const { width, height } = job.probe;
+
+  // The weakest size decides. Split posters measure per-panel, which
+  // dpiBySize already accounts for.
+  const worstDpi = Math.min(
+    ...sizeIdsFor(job.kind).map((id) => job.probe!.dpiBySize[id]),
+  );
+  const { upscaled } = await buildMaster({
+    source,
+    master,
+    width,
+    height,
+    worstDpi,
+    label: job.sourceName,
+  });
 
   const metadata = await sharp(master).metadata();
   const size = {
@@ -279,7 +312,7 @@ export async function upscale(job: PosterJob): Promise<ProbeResult> {
   return {
     ...job.probe,
     ...size,
-    upscaled: plan.kind === "model",
+    upscaled,
     dpiBySize: dpiBySize(size, job.kind),
     // Recomputed rather than carried over: a resample can change the aspect
     // ratio slightly through rounding, and coverage is derived from it.

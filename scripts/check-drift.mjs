@@ -64,6 +64,41 @@ const MIRRORS = [
     only: ["A5", "A4", "A3"],
   },
   {
+    // The retro and mini print paper sizes and borders. The storefront's crop
+    // editor frames a customer's photo to the window these leave inside the
+    // border; Studio cuts to the same window when it makes the print.
+    what: "photo print sizes and borders",
+    theirs: new URL("src/lib/custom-products.ts", STOREFRONT),
+    ours: new URL("src/lib/orders/photo-formats.ts", ROOT),
+    extract(source) {
+      const found = [];
+      const border = source.match(
+        /RETRO_BORDER\s*=\s*\{\s*side:\s*([\d.]+),\s*top:\s*([\d.]+),\s*bottom:\s*([\d.]+)/,
+      );
+      if (border) found.push(`retro-border=${border[1]},${border[2]},${border[3]}`);
+
+      const miniWidth = source.match(/MINI_POCKET_WIDTH_MM\s*=\s*([\d.]+)/);
+      if (miniWidth) found.push(`mini-width=${miniWidth[1]}`);
+
+      const miniHeight = source.match(
+        /widthMm:\s*MINI_POCKET_WIDTH_MM,\s*heightMm:\s*([\d.]+)/,
+      );
+      if (miniHeight) found.push(`mini-height=${miniHeight[1]}`);
+
+      for (const match of source.matchAll(
+        /(side|top|bottom):\s*(\d+)\s*\/\s*MINI_POCKET_WIDTH_MM/g,
+      )) {
+        found.push(`mini-${match[1]}-mm=${match[2]}`);
+      }
+      for (const match of source.matchAll(/widthMm:\s*([\d.]+),\s*heightMm:\s*([\d.]+)/g)) {
+        found.push(`paper=${match[1]}x${match[2]}`);
+      }
+      // Eight values are expected: border, mini width and height, three mini
+      // borders, two retro papers. Fewer means the shape of the source changed.
+      return found.length === 8 ? found.sort() : [];
+    },
+  },
+  {
     what: "Admin API version",
     theirs: new URL("src/lib/shopify/env.ts", STOREFRONT),
     ours: new URL("src/lib/shopify/env.ts", ROOT),
