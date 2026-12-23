@@ -186,9 +186,17 @@ export function ReviewScreen({
             body: JSON.stringify(payload),
           },
         );
-        const result = await response.json();
-        if (!response.ok) {
-          setMessage(result.error ?? "Save failed.");
+        // Parsed defensively: a missing route answers with an HTML 404 page,
+        // and the raw "Unexpected token '<'" told nobody what went wrong.
+        const result = (await response.json().catch(() => null)) as {
+          job?: PosterJob;
+          error?: string;
+        } | null;
+        if (!response.ok || !result?.job) {
+          setMessage(
+            result?.error ??
+              `Save failed (HTTP ${response.status}). If this keeps happening, restart the Studio server.`,
+          );
           return null;
         }
         setJob(result.job);
@@ -383,12 +391,21 @@ export function ReviewScreen({
         `/api/batches/${job.batchId}/jobs/${job.id}/drive`,
         { method: "POST" },
       );
-      const result = await response.json();
-      if (!response.ok) setMessage(result.error ?? "Drive upload failed.");
-      else {
+      const result = (await response.json().catch(() => null)) as {
+        job?: PosterJob;
+        files?: number;
+        error?: string;
+      } | null;
+      if (!response.ok || !result?.job) {
+        setMessage(
+          result?.error ?? `Drive upload failed (HTTP ${response.status}).`,
+        );
+      } else {
         setJob(result.job);
         setMessage(`Filed ${result.files} files to Drive`);
       }
+    } catch (cause) {
+      setMessage(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(null);
     }
