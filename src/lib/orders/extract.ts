@@ -16,7 +16,11 @@ export type ShopifyLine = {
   title: string;
   variantTitle: string | null;
   quantity: number;
-  product: { handle: string } | null;
+  product: {
+    handle: string;
+    /** The product's custom.drive_folder metafield: where its print files are. */
+    driveFolder?: { value: string } | null;
+  } | null;
   variant: { selectedOptions: { name: string; value: string }[] } | null;
   customAttributes: { key: string; value: string | null }[];
 };
@@ -26,6 +30,8 @@ export type ShopifyOrder = {
   name: string;
   createdAt: string;
   cancelledAt: string | null;
+  /** Shipped already, so nothing is left to print. */
+  fulfilled?: boolean;
   tags: string[];
   lines: ShopifyLine[];
 };
@@ -77,20 +83,69 @@ function sizeOf(line: ShopifyLine): { label: string; id: SizeId | null } {
   return { label, id: sizeIdFromLabel(option?.value) ?? sizeIdFromLabel(line.variantTitle) };
 }
 
+/** The folder id in a Drive folder link, or null if it isn't one. */
+export function driveFolderId(link: string | null | undefined): string | null {
+  return link?.match(/\/folders\/([A-Za-z0-9_-]+)/)?.[1] ?? null;
+}
+
 /**
- * The lines on this order that Studio handles, in order.
+ * A poster from the catalogue. Its print files were made when it was
+ * published and sit in its own Drive folder, so there is nothing to prepare,
+ * only the right size to point at. Anything that stops that fails with a
+ * reason, so the order isn't marked ready with a print missing.
  *
- * A line counts when it is one of the custom products. A custom line with no
- * photo is kept too and fails with a reason ("no artwork"), because that is an
- * order somebody has to chase rather than one to skip silently.
+ * A product with no Drive folder is not something Studio prints (every poster
+ * Studio publishes gets one), so it is left out. A deleted product can't be
+ * told apart, so it fails for someone to look at.
  */
-export function customItems(order: ShopifyOrder): OrderItem[] {
+function catalogueItem(line: ShopifyLine): OrderItem | null {
+  const folderId = driveFolderId(line.product?.driveFolder?.value);
+  if (line.product && !folderId) return null;
+
+  const size = sizeOf(line);
+  const error = !line.product
+    ? "This product is no longer in the store, so its print files can't be found."
+    : !size.id
+        ? `Could not tell which size was bought ("${size.label || "none"}").`
+        : undefined;
+
+  return {
+    lineId: line.id,
+    title: line.title,
+    handle: line.product?.handle ?? "",
+    kind: "catalogue",
+    sizeId: size.id,
+    sizeLabel: size.label,
+    quantity: Math.max(1, line.quantity),
+    gift: false,
+    photos: [],
+    status: error ? "failed" : "waiting",
+    ...(error ? { error } : {}),
+    warnings: [],
+    files: [],
+    ...(folderId ? { printFolderId: folderId } : {}),
+  };
+}
+
+/**
+ * Every line on this order, in order, as something Studio files.
+ *
+ * Custom products are prepared from the customer's photos. A custom line with
+ * no photo is kept too and fails with a reason ("no artwork"), because that is
+ * an order somebody has to chase rather than one to skip silently. Everything
+ * else is a catalogue poster (see catalogueItem).
+ */
+export function orderItems(order: ShopifyOrder): OrderItem[] {
   const items: OrderItem[] = [];
 
   for (const line of order.lines) {
     const handle = line.product?.handle ?? "";
     const kind = ORDER_PRODUCTS[handle];
-    if (!kind) continue;
+    if (!kind) {
+      const poster = catalogueItem(line);
+      if (poster) items.push(poster);
+      continue;
+    }
 
     const photos: OrderPhoto[] = [];
     const crops = new Map<number, string>();
@@ -166,6 +221,15 @@ export function customItems(order: ShopifyOrder): OrderItem[] {
   }
 
   return items;
+}
+
+/**
+ * The print files for one size among a poster folder's file names: "A4.png",
+ * or a split's panels "A4-p1.png" … (a folder can hold either, or both).
+ */
+export function printFileNames(names: string[], sizeId: SizeId): string[] {
+  const pattern = new RegExp(`^${sizeId}(-p\\d+)?\\.png$`, "i");
+  return names.filter((name) => pattern.test(name)).sort();
 }
 
 /** The Shopify hosts a customer's artwork can legitimately come from. */

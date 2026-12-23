@@ -3,10 +3,11 @@ import { test } from "node:test";
 
 import { cropPixels, centredCover, parseCropNote } from "../src/lib/orders/crop-note.ts";
 import {
-  customItems,
+  orderItems,
   isShopifyFileUrl,
   numericId,
   photoIndex,
+  printFileNames,
   sizeIdFromLabel,
   type ShopifyLine,
   type ShopifyOrder,
@@ -66,7 +67,7 @@ test("sizes are read from the option the customer picked", () => {
 });
 
 test("a poster line becomes one waiting item at the size bought", () => {
-  const [item] = customItems(order([line({ size: "A3", quantity: 2 })]));
+  const [item] = orderItems(order([line({ size: "A3", quantity: 2 })]));
   assert.equal(item.kind, "poster");
   assert.equal(item.sizeId, "A3");
   assert.equal(item.quantity, 2);
@@ -75,7 +76,7 @@ test("a poster line becomes one waiting item at the size bought", () => {
 });
 
 test("a split poster is its own kind", () => {
-  const [item] = customItems(
+  const [item] = orderItems(
     order([line({ handle: "custom-split-poster", title: "Custom Split Poster", size: "A4" })]),
   );
   assert.equal(item.kind, "split");
@@ -83,18 +84,39 @@ test("a split poster is its own kind", () => {
   assert.equal(item.status, "waiting");
 });
 
-test("catalogue posters and other lines are left alone", () => {
-  const items = customItems(
-    order([
-      line({ handle: "bmw-m4-03-cars-posters", customAttributes: [] }),
-      line({ handle: "double-sided-tape", customAttributes: [] }),
-    ]),
+test("a catalogue poster points at its own Drive folder; other products are left out", () => {
+  const poster = line({ handle: "bmw-m4-03-cars-posters", size: "A4", customAttributes: [] });
+  poster.product = {
+    handle: "bmw-m4-03-cars-posters",
+    driveFolder: { value: "https://drive.google.com/drive/folders/1AbC-d_9" },
+  };
+  const items = orderItems(
+    order([poster, line({ handle: "double-sided-tape", customAttributes: [] })]),
   );
-  assert.equal(items.length, 0);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].kind, "catalogue");
+  assert.equal(items[0].sizeId, "A4");
+  assert.equal(items[0].printFolderId, "1AbC-d_9");
+  assert.equal(items[0].status, "waiting");
+});
+
+test("a catalogue poster whose size can't be read, or whose product is gone, fails", () => {
+  const odd = line({ handle: "bmw-m4-03-cars-posters", size: "Jumbo", customAttributes: [] });
+  odd.product = {
+    handle: "bmw-m4-03-cars-posters",
+    driveFolder: { value: "https://drive.google.com/drive/folders/abc" },
+  };
+  const gone = line({ customAttributes: [] });
+  gone.product = null;
+  const [a, b] = orderItems(order([odd, gone]));
+  assert.equal(a.status, "failed");
+  assert.match(a.error ?? "", /Jumbo/);
+  assert.equal(b.status, "failed");
+  assert.match(b.error ?? "", /no longer in the store/);
 });
 
 test("the free-gift pack is made like any set, with every photo in order", () => {
-  const [item] = customItems(
+  const [item] = orderItems(
     order([
       line({
         handle: "retro-prints",
@@ -121,19 +143,19 @@ test("the free-gift pack is made like any set, with every photo in order", () =>
 });
 
 test("a custom line with no photo fails with a reason instead of vanishing", () => {
-  const [item] = customItems(order([line({ customAttributes: [] })]));
+  const [item] = orderItems(order([line({ customAttributes: [] })]));
   assert.equal(item.status, "failed");
   assert.match(item.error ?? "", /no artwork/i);
 });
 
 test("an unknown size is kept as null so it can be refused, not guessed", () => {
-  const [item] = customItems(order([line({ size: "Jumbo" })]));
+  const [item] = orderItems(order([line({ size: "Jumbo" })]));
   assert.equal(item.sizeId, null);
   assert.equal(item.sizeLabel, "Jumbo");
 });
 
 test("the customer's note is carried across", () => {
-  const [item] = customItems(
+  const [item] = orderItems(
     order([line({ customAttributes: [{ key: "Artwork", value: CDN }, { key: "Note", value: "  Please keep the border  " }] })]),
   );
   assert.equal(item.note, "Please keep the border");
@@ -201,7 +223,7 @@ test("the cover trim takes the biggest centred area of the print's shape", () =>
 
 test("two lines with the same name and size get different folders", () => {
   const taken = new Set<string>();
-  const [a, b] = customItems(
+  const [a, b] = orderItems(
     order([line({ size: "A4" }), line({ id: "gid://shopify/LineItem/2", size: "A4" })]),
   );
   assert.equal(itemFolderName(a, taken), "Custom Poster - A4");
@@ -209,13 +231,13 @@ test("two lines with the same name and size get different folders", () => {
 });
 
 test("copies show in the folder name", () => {
-  const [item] = customItems(order([line({ size: "A3", quantity: 3 })]));
+  const [item] = orderItems(order([line({ size: "A3", quantity: 3 })]));
   assert.equal(itemFolderName(item, new Set()), "Custom Poster - A3 x3");
 });
 
 test("an order's first status comes from its items", () => {
-  const poster = customItems(order([line({})]));
-  const photos = customItems(
+  const poster = orderItems(order([line({})]));
+  const photos = orderItems(
     order([
       line({
         handle: "retro-prints",
@@ -227,7 +249,7 @@ test("an order's first status comes from its items", () => {
       }),
     ]),
   );
-  const empty = customItems(order([line({ customAttributes: [] })]));
+  const empty = orderItems(order([line({ customAttributes: [] })]));
 
   assert.equal(initialStatus(poster), "waiting");
   assert.equal(initialStatus(photos), "waiting");
@@ -240,7 +262,7 @@ test("an order marked processing that nothing is working on is shown as stopped"
     id: "6001234567",
     name: "#1012",
     createdAt: "2026-12-10T08:00:00Z",
-    items: customItems(order([line({})])).map((item) => ({ ...item, status: "processing" as const })),
+    items: orderItems(order([line({})])).map((item) => ({ ...item, status: "processing" as const })),
     status: "processing",
     activity: "Custom Poster: uploading 1 of 2 to Drive",
     markedInShopify: false,
@@ -264,7 +286,7 @@ test("the screen is never given a customer's file link", () => {
     id: "6001234567",
     name: "#1012",
     createdAt: "2026-12-10T08:00:00Z",
-    items: customItems(order([line({})])),
+    items: orderItems(order([line({})])),
     status: "waiting",
     markedInShopify: false,
     seenAt: 1,
@@ -290,7 +312,7 @@ test("orders fall into the four groups the screen filters by", () => {
 });
 
 test("the screen is given links to the order and its folders, and the sheets it is on", () => {
-  const items = customItems(order([line({})]));
+  const items = orderItems(order([line({})]));
   items[0].folderId = "abc123";
   items[0].sheets = [4, 7];
   const stored: StudioOrder = {
@@ -313,7 +335,15 @@ test("the screen is given links to the order and its folders, and the sheets it 
   // No store configured: no link rather than a broken one.
   assert.equal(viewOrder(stored, false).shopifyUrl, undefined);
   // No folder yet: no link, and no sheets is an empty list.
-  const bare = viewOrder({ ...stored, items: customItems(order([line({})])) }, false);
+  const bare = viewOrder({ ...stored, items: orderItems(order([line({})])) }, false);
   assert.equal(bare.items[0].folderUrl, undefined);
   assert.deepEqual(bare.items[0].sheets, []);
+});
+
+test("a catalogue poster's print files are picked by size, whole or in panels", () => {
+  const folder = ["original.jpg", "A4.png", "A3.png", "A3-p1.png", "A3-p2.png", "A3-p3.png", "13x19-p2.png", "13x19-p1.png", "A4 copy.png"];
+  assert.deepEqual(printFileNames(folder, "A4"), ["A4.png"]);
+  assert.deepEqual(printFileNames(folder, "A3"), ["A3-p1.png", "A3-p2.png", "A3-p3.png", "A3.png"]);
+  assert.deepEqual(printFileNames(folder, "13x19"), ["13x19-p1.png", "13x19-p2.png"]);
+  assert.deepEqual(printFileNames(folder, "A5"), []);
 });

@@ -22,6 +22,9 @@ const LINE_FIELDS = /* GraphQL */ `
   quantity
   product {
     handle
+    driveFolder: metafield(namespace: "custom", key: "drive_folder") {
+      value
+    }
   }
   variant {
     selectedOptions {
@@ -52,6 +55,7 @@ const RECENT_ORDERS = /* GraphQL */ `
         name
         createdAt
         cancelledAt
+        displayFulfillmentStatus
         tags
         lineItems(first: 15) {
           pageInfo {
@@ -83,6 +87,7 @@ type OrderNode = {
   name: string;
   createdAt: string;
   cancelledAt: string | null;
+  displayFulfillmentStatus: string;
   tags: string[];
   lineItems: { pageInfo: { hasNextPage: boolean }; nodes: ShopifyLine[] };
 };
@@ -91,14 +96,18 @@ type OrderNode = {
 const MAX_ORDERS = 400;
 
 /**
- * Recent orders that are not cancelled and not already marked done in Shopify.
+ * Recent orders that are not cancelled and not already marked done in Shopify
+ * (with `includeDone`, those too).
  *
  * `days` bounds how far back a check looks; an order older than that which was
  * never prepared has to be queued by hand.
  */
-export async function fetchRecentOrders(days = 45): Promise<ShopifyOrder[]> {
+export async function fetchRecentOrders(
+  days = 45,
+  { includeDone = false }: { includeDone?: boolean } = {},
+): Promise<ShopifyOrder[]> {
   const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
-  const query = `created_at:>=${since} -tag:${DONE_TAG}`;
+  const query = `created_at:>=${since}${includeDone ? "" : ` -tag:${DONE_TAG}`}`;
 
   const found: ShopifyOrder[] = [];
   let after: string | null = null;
@@ -128,6 +137,7 @@ export async function fetchRecentOrders(days = 45): Promise<ShopifyOrder[]> {
         name: node.name,
         createdAt: node.createdAt,
         cancelledAt: node.cancelledAt,
+        fulfilled: node.displayFulfillmentStatus === "FULFILLED",
         tags: node.tags,
         lines,
       });

@@ -2,13 +2,17 @@ import type { PhotoFormatId } from "@/lib/orders/photo-formats";
 import type { SizeId } from "@/lib/print/types";
 
 /**
- * Customer orders that carry the customer's own artwork.
+ * Customer orders, and the print files each one needs.
  *
  * The storefront stores each uploaded photo in Shopify Files and puts its link
  * on the order line as a line property: "Artwork", "Artwork 2" … (plus a
  * "Crop n" note when the crop could not be baked into the uploaded file).
  * Studio reads those lines, prepares print files at the size the customer
  * bought, and files them to Drive.
+ *
+ * A catalogue poster's print files already exist in its own Drive folder
+ * (the product's custom.drive_folder link), so for those Studio only puts a
+ * shortcut to the right size in the order's folder.
  */
 
 /**
@@ -19,7 +23,7 @@ import type { SizeId } from "@/lib/print/types";
  * free-gift pack: several photos, each on its own bordered print. Those are
  * printed several to a sheet, not one file each.
  */
-export type OrderItemKind = "poster" | "split" | "photo-set";
+export type OrderItemKind = "poster" | "split" | "photo-set" | "catalogue";
 
 /**
  * waiting     found, not started
@@ -97,6 +101,8 @@ export type OrderItem = {
   prints?: PoolPrint[];
   /** For a photo set: the numbers of the sheets its prints went on. */
   sheets?: number[];
+  /** For a catalogue poster: the Drive folder holding its print files. */
+  printFolderId?: string;
 };
 
 export type StudioOrder = {
@@ -122,6 +128,8 @@ export type StudioOrder = {
   updatedAt: number;
   /** Set while processing; a stale one means the server stopped mid-order. */
   startedAt?: number;
+  /** True once the customer's uploads sit in the order's folder in Shopify Files. */
+  uploadsFiled?: boolean;
 };
 
 /** The product handles Studio knows how to prepare. */

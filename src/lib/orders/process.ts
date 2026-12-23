@@ -3,10 +3,16 @@ import "server-only";
 import { join } from "node:path";
 
 import { driveConnected } from "@/lib/drive/auth";
-import { ensureFolder, findFile, uploadFile } from "@/lib/drive/files";
+import {
+  ensureFolder,
+  ensureShortcut,
+  findFile,
+  listFolderFiles,
+  uploadFile,
+} from "@/lib/drive/files";
 import { driveFolderUrl, safeFolderName } from "@/lib/drive/naming";
 import { downloadArtwork } from "@/lib/orders/download";
-import { customItems, numericId } from "@/lib/orders/extract";
+import { numericId, orderItems, printFileNames } from "@/lib/orders/extract";
 import { finishOrder, ordersRoot, save } from "@/lib/orders/lifecycle";
 import { PHOTO_FORMATS, photoFormatFor } from "@/lib/orders/photo-formats";
 import { poolAbsolutePath, poolRelativePath } from "@/lib/orders/pool-store";
@@ -14,6 +20,7 @@ import { renderOrderPhoto, renderPhotoPrint } from "@/lib/orders/render";
 import { makeSheets, sheetJobState } from "@/lib/orders/sheets";
 import type { PhotoFormatId } from "@/lib/orders/photo-formats";
 import { fetchRecentOrders } from "@/lib/orders/shopify";
+import { fileOrderUploads } from "@/lib/orders/shopify-files";
 import {
   clearWorkFiles,
   listOrders,
@@ -21,7 +28,13 @@ import {
   readOrder,
   writeOrder,
 } from "@/lib/orders/store";
-import type { ItemStatus, OrderItem, OrderStatus, StudioOrder } from "@/lib/orders/types";
+import {
+  DONE_TAG,
+  type ItemStatus,
+  type OrderItem,
+  type OrderStatus,
+  type StudioOrder,
+} from "@/lib/orders/types";
 import { stat } from "node:fs/promises";
 
 /**
@@ -112,7 +125,7 @@ async function failOrder(orderId: string, message: string): Promise<void> {
 /* ------------------------------------------------------------------ check */
 
 export type CheckSummary = {
-  /** Orders with custom artwork that Shopify returned. */
+  /** Orders with something to print that Shopify returned. */
   found: number;
   /** Of those, how many Studio had not seen before. */
   added: number;
@@ -134,16 +147,20 @@ export async function checkNewOrders(): Promise<CheckSummary> {
   let added = 0;
 
   for (const shopify of orders) {
-    const items = customItems(shopify);
+    const items = orderItems(shopify);
     if (items.length === 0) continue;
-    found += 1;
 
     const id = numericId(shopify.id);
     const known = await readOrder(id);
     if (known) {
+      found += 1;
       await upgradeLegacy(known);
       continue;
     }
+    // Shipped already (orders from before Studio filed every poster): there
+    // is nothing left to print.
+    if (shopify.fulfilled) continue;
+    found += 1;
 
     const now = Date.now();
     await writeOrder({
@@ -171,6 +188,65 @@ export async function checkNewOrders(): Promise<CheckSummary> {
   }
 
   return { found, added, queued, driveConnected: connected };
+}
+
+/**
+ * Bring orders from before Studio filed catalogue posters and sorted uploads up
+ * to date, including ones already marked done in Shopify.
+ *
+ * A known order gets any line it does not have yet (a catalogue poster) and is
+ * queued, which prepares the new lines, sorts its uploads in Shopify Files and
+ * marks it again. A done order Studio has no record of (prepared on another
+ * machine) is recorded with its custom lines as already done, so only the new
+ * work happens. New orders are left for "Check new orders".
+ */
+export async function catchUpOrders(): Promise<{ updated: string[]; driveConnected: boolean }> {
+  const updated: string[] = [];
+  const connected = await driveConnected();
+
+  for (const shopify of await fetchRecentOrders(45, { includeDone: true })) {
+    const items = orderItems(shopify);
+    if (items.length === 0 || shopify.fulfilled) continue;
+
+    const id = numericId(shopify.id);
+    const known = await readOrder(id);
+    const done = shopify.tags.includes(DONE_TAG);
+    if (!known && !done) continue; // a new order: "Check new orders" takes it
+    if (isActive(id)) continue; // being prepared now; its uploads are sorted at the end
+
+    if (known) {
+      const have = new Set(known.items.map((item) => item.lineId));
+      const extra = items.filter((item) => !have.has(item.lineId));
+      if (extra.length === 0 && known.uploadsFiled) continue;
+      if (extra.length > 0) await writeOrder({ ...known, items: [...known.items, ...extra] });
+    } else {
+      const now = Date.now();
+      await writeOrder({
+        id,
+        name: shopify.name,
+        createdAt: shopify.createdAt,
+        items: items.map((item) =>
+          item.kind === "catalogue"
+            ? item
+            : {
+                ...item,
+                status: "done",
+                error: undefined,
+                warnings: ["Prepared earlier; its files are already in the order's Drive folder."],
+              },
+        ),
+        status: "waiting",
+        markedInShopify: true,
+        seenAt: now,
+        updatedAt: now,
+      });
+    }
+
+    updated.push(shopify.name);
+    if (connected) enqueueOrder(id);
+  }
+
+  return { updated, driveConnected: connected };
 }
 
 /**
@@ -301,7 +377,66 @@ export async function processOrder(orderId: string): Promise<void> {
   }
 
   await clearWorkFiles(order.id);
+  await fileUploads(order);
   await finishOrder(order);
+}
+
+/**
+ * Moves the order's uploads into its folder in Shopify Files. Tidying only:
+ * a failure is logged and tried again the next time the order is processed.
+ */
+async function fileUploads(order: StudioOrder): Promise<void> {
+  if (order.uploadsFiled || process.env.STUDIO_ORDERS_DRY_RUN === "1") return;
+  try {
+    await save(order, { activity: "Sorting the uploads in Shopify Files" });
+    await fileOrderUploads(order);
+    await save(order, { uploadsFiled: true, activity: undefined });
+  } catch (cause) {
+    console.warn(
+      `[orders] ${order.name}: could not sort its uploads in Shopify Files: ${
+        cause instanceof Error ? cause.message : String(cause)
+      }`,
+    );
+    await save(order, { activity: undefined });
+  }
+}
+
+/**
+ * A catalogue poster: shortcuts in the order's folder to the print files
+ * already in the poster's own Drive folder, at the size bought.
+ */
+async function prepareCatalogue(
+  order: StudioOrder,
+  item: OrderItem,
+  folderName: string,
+): Promise<ItemStatus> {
+  if (!item.sizeId) {
+    throw new Error(`Could not tell which size was bought ("${item.sizeLabel || "none"}").`);
+  }
+  if (!item.printFolderId) throw new Error("This poster has no Drive folder link.");
+
+  await save(order, { activity: `${item.title}: finding the ${item.sizeLabel} print` });
+  const listed = await listFolderFiles(item.printFolderId);
+  if (!listed.ok) throw new Error(listed.error);
+
+  const byName = new Map(listed.value.map((file) => [file.name, file.id]));
+  const names = printFileNames([...byName.keys()], item.sizeId);
+  if (names.length === 0) {
+    throw new Error(`The poster's Drive folder has no ${item.sizeLabel} print file (${item.sizeId}.png).`);
+  }
+
+  const folder = await ensureFolder(folderName, order.driveFolderId!);
+  if (!folder.ok) throw new Error(folder.error);
+  item.folderId = folder.value;
+
+  for (const name of names) {
+    const linked = await ensureShortcut(name, byName.get(name)!, folder.value);
+    if (!linked.ok) throw new Error(linked.error);
+  }
+
+  item.warnings = [];
+  item.files = names;
+  return "done";
 }
 
 async function prepareItem(
@@ -311,6 +446,7 @@ async function prepareItem(
   folderName: string,
 ): Promise<ItemStatus> {
   if (item.kind === "photo-set") return preparePhotoSet(order, item, position, folderName);
+  if (item.kind === "catalogue") return prepareCatalogue(order, item, folderName);
 
   if (!item.sizeId) {
     throw new Error(

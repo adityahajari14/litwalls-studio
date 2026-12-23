@@ -54,9 +54,11 @@ export async function admin<T>(
      * committed, so it is reported instead of repeated.
      */
     idempotent?: boolean;
+    /** An Admin API version other than the pinned one, for newer fields. */
+    version?: string;
   } = {},
 ): Promise<T> {
-  const { endpoint, accessToken } = adminConfig();
+  const { endpoint, accessToken } = adminConfig(options.version);
   const idempotent = options.idempotent !== false;
 
   return withRetry("Admin API request", async () => {

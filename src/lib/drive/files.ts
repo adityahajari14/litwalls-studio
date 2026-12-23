@@ -252,6 +252,60 @@ export async function listAll<T>(query: string, fields: string): Promise<Result<
 export const FOLDER_QUERY = `mimeType = '${FOLDER_MIME}' and trashed = false`;
 export const FILE_QUERY = `mimeType != '${FOLDER_MIME}' and trashed = false`;
 
+/** The files (not folders) directly inside a folder, by name. */
+export async function listFolderFiles(
+  folderId: string,
+): Promise<Result<{ id: string; name: string }[]>> {
+  return listAll<{ id: string; name: string }>(
+    `'${escapeQuery(folderId)}' in parents and ${FILE_QUERY}`,
+    "id,name",
+  );
+}
+
+const SHORTCUT_MIME = "application/vnd.google-apps.shortcut";
+
+/**
+ * A shortcut named `name` in `parentId` that opens `targetId`, made once.
+ *
+ * Used for a catalogue poster's print file: the file stays in the poster's own
+ * folder, where every order of that poster can point at it, and nothing is
+ * copied (a print file is tens of megabytes).
+ */
+export async function ensureShortcut(
+  name: string,
+  targetId: string,
+  parentId: string,
+): Promise<Result<string>> {
+  const query = [
+    `name = '${escapeQuery(name)}'`,
+    `'${escapeQuery(parentId)}' in parents`,
+    `mimeType = '${SHORTCUT_MIME}'`,
+    "trashed = false",
+  ].join(" and ");
+  const found = await driveJson(
+    `${API}/files?q=${encodeURIComponent(query)}&fields=files(id,shortcutDetails)&pageSize=10`,
+    { label: "Drive shortcut lookup failed" },
+  );
+  if (!found.ok) return found;
+  const existing = (
+    found.value.files as { id: string; shortcutDetails?: { targetId?: string } }[] | undefined
+  )?.find((file) => file.shortcutDetails?.targetId === targetId);
+  if (existing) return ok(existing.id);
+
+  const created = await driveJson(`${API}/files?fields=id`, {
+    method: "POST",
+    body: JSON.stringify({
+      name,
+      mimeType: SHORTCUT_MIME,
+      parents: [parentId],
+      shortcutDetails: { targetId },
+    }),
+    label: `Could not create a Drive shortcut to "${name}"`,
+  });
+  if (!created.ok) return created;
+  return ok(created.value.id as string);
+}
+
 /**
  * Move a file or folder to the Drive trash — recoverable from there for 30
  * days, unlike a delete. A folder takes its contents with it.

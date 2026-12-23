@@ -55,7 +55,12 @@ type Filter = "all" | OrderGroup;
 /** How many orders the list shows before "Show all". */
 const PAGE = 25;
 
-const KIND_LABEL = { poster: "Poster", split: "Split poster", "photo-set": "Photo prints" } as const;
+const KIND_LABEL = {
+  poster: "Poster",
+  split: "Split poster",
+  "photo-set": "Photo prints",
+  catalogue: "Catalogue poster",
+} as const;
 
 function placed(iso: string) {
   return new Date(iso).toLocaleString(undefined, {
@@ -352,7 +357,7 @@ function ItemRow({ item }: { item: ItemView }) {
             {item.sizeLabel ? `${item.sizeLabel} · ` : ""}
             {KIND_LABEL[item.kind]}
             {item.quantity > 1 ? ` · ×${item.quantity}` : ""}
-            {` · ${plural(item.photoCount, "photo")}`}
+            {item.kind === "catalogue" ? "" : ` · ${plural(item.photoCount, "photo")}`}
           </span>
           {item.gift ? <Badge className="ml-2">Free gift</Badge> : null}
         </div>

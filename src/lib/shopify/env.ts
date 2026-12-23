@@ -25,6 +25,11 @@ function required(name: string) {
  */
 export const ADMIN_API_VERSION = "2025-01";
 export const STOREFRONT_API_VERSION = "2025-01";
+/**
+ * Folders in Content → Files only exist from 2027-01, so the calls that file
+ * customers' uploads into them ask for it explicitly (orders/shopify-files.ts).
+ */
+export const FILES_API_VERSION = "2027-01";
 
 function storeOrigin() {
   const store = required("SHOPIFY_STORE_DOMAIN");
@@ -52,9 +57,9 @@ export function storeAdminUrl(): string {
  * happens, litwalls/.env.local must be updated in the same sitting or the
  * storefront's custom-poster upload silently breaks.
  */
-export function adminConfig() {
+export function adminConfig(version: string = ADMIN_API_VERSION) {
   return {
-    endpoint: `${storeOrigin()}/admin/api/${ADMIN_API_VERSION}/graphql.json`,
+    endpoint: `${storeOrigin()}/admin/api/${version}/graphql.json`,
     accessToken: required("SHOPIFY_ADMIN_ACCESS_TOKEN"),
   };
 }

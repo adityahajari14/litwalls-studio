@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import sharp from "sharp";
 
-import { customItems, type ShopifyLine, type ShopifyOrder } from "../src/lib/orders/extract.ts";
+import { orderItems, type ShopifyLine, type ShopifyOrder } from "../src/lib/orders/extract.ts";
 import {
   PHOTO_FORMAT_IDS,
   PHOTO_FORMATS,
@@ -338,7 +338,7 @@ function setLine(over: {
 }
 
 test("a retro set becomes a waiting photo set with its print type and set size", () => {
-  const [item] = customItems(
+  const [item] = orderItems(
     shopifyOrder([
       setLine({
         handle: "retro-prints",
@@ -359,7 +359,7 @@ test("a retro set becomes a waiting photo set with its print type and set size",
 });
 
 test("a mini set has no size option and is still recognised", () => {
-  const [item] = customItems(
+  const [item] = orderItems(
     shopifyOrder([
       setLine({
         handle: "mini-pocket-prints-pack-of-5",
@@ -373,7 +373,7 @@ test("a mini set has no size option and is still recognised", () => {
 });
 
 test("an unknown retro size fails with a reason", () => {
-  const [item] = customItems(
+  const [item] = orderItems(
     shopifyOrder([
       setLine({
         handle: "retro-prints",
@@ -390,7 +390,7 @@ test("an unknown retro size fails with a reason", () => {
 });
 
 test("the free-gift pack is made the same way as a paid set", () => {
-  const [item] = customItems(
+  const [item] = orderItems(
     shopifyOrder([
       setLine({
         handle: "mini-pocket-prints-pack-of-5",
@@ -407,7 +407,7 @@ test("the free-gift pack is made the same way as a paid set", () => {
 });
 
 test("a free gift the customer never added photos to is nothing to chase", () => {
-  const [item] = customItems(
+  const [item] = orderItems(
     shopifyOrder([
       setLine({
         handle: "retro-prints",
@@ -426,7 +426,7 @@ test("a free gift the customer never added photos to is nothing to chase", () =>
 });
 
 test("a paid set with no photos still fails", () => {
-  const [item] = customItems(
+  const [item] = orderItems(
     shopifyOrder([
       setLine({
         handle: "retro-prints",
@@ -442,7 +442,7 @@ test("a paid set with no photos still fails", () => {
 });
 
 test("the folder of a gift says so", () => {
-  const [item] = customItems(
+  const [item] = orderItems(
     shopifyOrder([
       setLine({
         handle: "mini-pocket-prints-pack-of-5",
