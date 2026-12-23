@@ -295,7 +295,8 @@ export async function retryOrder(orderId: string): Promise<boolean> {
     status: "waiting",
     error: undefined,
     items: order.items.map((item) =>
-      item.status === "failed" && item.photos.length > 0
+      item.status === "failed" &&
+      (item.photos.length > 0 || (item.kind === "catalogue" && item.printFolderId && item.sizeId))
         ? { ...item, status: "waiting", error: undefined }
         : item,
     ),
@@ -389,8 +390,9 @@ async function fileUploads(order: StudioOrder): Promise<void> {
   if (order.uploadsFiled || process.env.STUDIO_ORDERS_DRY_RUN === "1") return;
   try {
     await save(order, { activity: "Sorting the uploads in Shopify Files" });
-    await fileOrderUploads(order);
-    await save(order, { uploadsFiled: true, activity: undefined });
+    const { missing } = await fileOrderUploads(order);
+    // Anything not found yet is looked for again next time.
+    await save(order, { uploadsFiled: missing === 0, activity: undefined });
   } catch (cause) {
     console.warn(
       `[orders] ${order.name}: could not sort its uploads in Shopify Files: ${

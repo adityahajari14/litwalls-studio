@@ -84,7 +84,7 @@ test("a split poster is its own kind", () => {
   assert.equal(item.status, "waiting");
 });
 
-test("a catalogue poster points at its own Drive folder; other products are left out", () => {
+test("a catalogue poster points at its own Drive folder; a product without one fails", () => {
   const poster = line({ handle: "bmw-m4-03-cars-posters", size: "A4", customAttributes: [] });
   poster.product = {
     handle: "bmw-m4-03-cars-posters",
@@ -93,11 +93,13 @@ test("a catalogue poster points at its own Drive folder; other products are left
   const items = orderItems(
     order([poster, line({ handle: "double-sided-tape", customAttributes: [] })]),
   );
-  assert.equal(items.length, 1);
+  assert.equal(items.length, 2);
   assert.equal(items[0].kind, "catalogue");
   assert.equal(items[0].sizeId, "A4");
   assert.equal(items[0].printFolderId, "1AbC-d_9");
   assert.equal(items[0].status, "waiting");
+  assert.equal(items[1].status, "failed");
+  assert.match(items[1].error ?? "", /no Drive folder link/);
 });
 
 test("a catalogue poster whose size can't be read, or whose product is gone, fails", () => {

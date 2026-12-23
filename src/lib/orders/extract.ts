@@ -93,19 +93,15 @@ export function driveFolderId(link: string | null | undefined): string | null {
  * published and sit in its own Drive folder, so there is nothing to prepare,
  * only the right size to point at. Anything that stops that fails with a
  * reason, so the order isn't marked ready with a print missing.
- *
- * A product with no Drive folder is not something Studio prints (every poster
- * Studio publishes gets one), so it is left out. A deleted product can't be
- * told apart, so it fails for someone to look at.
  */
-function catalogueItem(line: ShopifyLine): OrderItem | null {
+function catalogueItem(line: ShopifyLine): OrderItem {
   const folderId = driveFolderId(line.product?.driveFolder?.value);
-  if (line.product && !folderId) return null;
-
   const size = sizeOf(line);
   const error = !line.product
     ? "This product is no longer in the store, so its print files can't be found."
-    : !size.id
+    : !folderId
+      ? "This product has no Drive folder link (custom.drive_folder), so its print files can't be found."
+      : !size.id
         ? `Could not tell which size was bought ("${size.label || "none"}").`
         : undefined;
 
@@ -142,8 +138,7 @@ export function orderItems(order: ShopifyOrder): OrderItem[] {
     const handle = line.product?.handle ?? "";
     const kind = ORDER_PRODUCTS[handle];
     if (!kind) {
-      const poster = catalogueItem(line);
-      if (poster) items.push(poster);
+      items.push(catalogueItem(line));
       continue;
     }
 

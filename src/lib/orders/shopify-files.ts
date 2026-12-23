@@ -195,22 +195,26 @@ async function filesFor(urls: string[], placedAt: string): Promise<Map<string, F
 }
 
 /**
- * Moves every upload on the order into its folder. Returns how many moved.
- * Files already there, or no longer in Shopify, are left as they are.
+ * Moves every upload on the order into its folder. Files already there are
+ * left as they are; `missing` counts addresses with no file found.
  */
-export async function fileOrderUploads(order: StudioOrder): Promise<number> {
+export async function fileOrderUploads(
+  order: StudioOrder,
+): Promise<{ moved: number; missing: number }> {
   const urls = [
     ...new Set(order.items.flatMap((item) => item.photos.map((photo) => photo.url))),
   ];
-  if (urls.length === 0) return 0;
+  if (urls.length === 0) return { moved: 0, missing: 0 };
 
   const folder = await ensurePath([...ORDERS_PATH, orderFolderName(order.name)]);
 
   const found = await filesFor(urls, order.createdAt);
   const moves: string[] = [];
+  let missing = 0;
   for (const url of urls) {
     const file = found.get(withoutQuery(url));
     if (!file) {
+      missing += 1;
       console.warn(`[orders] ${order.name}: no file in Shopify for ${fileNameOf(url)}`);
       continue;
     }
@@ -232,5 +236,5 @@ export async function fileOrderUploads(order: StudioOrder): Promise<number> {
     }
   }
 
-  return moves.length;
+  return { moved: moves.length, missing };
 }
