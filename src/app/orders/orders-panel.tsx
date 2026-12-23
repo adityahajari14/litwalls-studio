@@ -80,16 +80,19 @@ function plural(count: number, word: string) {
 }
 
 /**
- * The Orders screen: one button to look for new orders, and what became of each.
+ * The Orders screen: look for new orders, start or cancel preparing them, and
+ * see what became of each.
  *
- * Nothing here runs by itself. Pressing "Check new orders" reads Shopify and
- * starts preparing what it finds; the list then updates as the work goes on.
+ * Nothing here runs by itself. "Check new orders" only reads Shopify; "Start
+ * preparing" (for the list or one order) does the work, and the list then
+ * updates as it goes on.
  */
 export function OrdersPanel({ initial }: { initial: Payload }) {
   const [data, setData] = useState<Payload>(initial);
   const [checking, setChecking] = useState(false);
   const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-  const [retrying, setRetrying] = useState<string | null>(null);
+  /** The order whose button was just pressed, or "all" for the list's buttons. */
+  const [acting, setActing] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -109,6 +112,10 @@ export function OrdersPanel({ initial }: { initial: Payload }) {
   const active: Filter = filter !== "all" && counts[filter] === 0 ? "all" : filter;
   const visible = data.orders.filter((order) => active === "all" || orderGroup(order.status) === active);
   const shown = showAll ? visible : visible.slice(0, PAGE);
+
+  const ready = data.orders.filter((order) => order.status === "waiting" && !order.active).length;
+  const running = data.orders.filter((order) => order.active);
+  const stopping = running.length > 0 && running.every((order) => order.stopping);
 
   const busy =
     data.sheetJob.running ||
@@ -131,17 +138,12 @@ export function OrdersPanel({ initial }: { initial: Payload }) {
 
       if (!response.ok || !body.ok) {
         setNotice({ tone: "error", text: body.error ?? "Could not reach Shopify." });
-      } else if (!body.driveConnected && body.added + body.found > 0) {
-        setNotice({
-          tone: "error",
-          text: "Found orders, but Google Drive is not connected. Connect it in Settings, then check again.",
-        });
-      } else if (body.found === 0) {
+      } else if (body.found === 0 && body.ready === 0) {
         setNotice({ tone: "ok", text: "No orders with customer photos in the last 45 days." });
-      } else if (body.queued > 0) {
+      } else if (body.ready > 0) {
         setNotice({
           tone: "ok",
-          text: `${plural(body.added, "new order")}. Started preparing ${plural(body.queued, "order")}.`,
+          text: `${plural(body.added, "new order")}. ${plural(body.ready, "order")} ready to start.`,
         });
       } else {
         setNotice({
@@ -157,15 +159,20 @@ export function OrdersPanel({ initial }: { initial: Payload }) {
     }
   }
 
-  async function retry(orderId: string) {
-    setRetrying(orderId);
+  /** Start, cancel or retry: one order, or the whole list when `orderId` is left out. */
+  async function act(action: "start" | "cancel" | "retry", orderId?: string) {
+    setActing(orderId ?? "all");
+    setNotice(null);
     try {
-      const response = await fetch(`/api/orders/${orderId}/retry`, { method: "POST" });
+      const path = orderId ? `/api/orders/${orderId}/${action}` : `/api/orders/${action}`;
+      const response = await fetch(path, { method: "POST" });
       const body = await response.json();
-      if (!response.ok) setNotice({ tone: "error", text: body.error ?? "Could not retry." });
+      if (!response.ok) setNotice({ tone: "error", text: body.error ?? `Could not ${action}.` });
       await refresh();
+    } catch (cause) {
+      setNotice({ tone: "error", text: cause instanceof Error ? cause.message : `Could not ${action}.` });
     } finally {
-      setRetrying(null);
+      setActing(null);
     }
   }
 
@@ -195,9 +202,13 @@ export function OrdersPanel({ initial }: { initial: Payload }) {
       <Card className="flex flex-wrap items-center justify-between gap-3 p-3.5">
         <div className="min-w-0 text-sm text-ink-600">
           <p>
-            {busy
-              ? "Preparing print files…"
-              : "Looks at Shopify for orders with customer photos and prepares them."}
+            {stopping
+              ? "Stopping after the current step…"
+              : running.length > 0
+                ? "Preparing print files…"
+                : data.sheetJob.running
+                  ? "Making sheets…"
+                  : "Check for orders with customer photos, then start preparing them."}
           </p>
           {notice ? (
             <p
@@ -209,13 +220,33 @@ export function OrdersPanel({ initial }: { initial: Payload }) {
           ) : null}
           {!data.driveConnected ? (
             <p className="mt-1 text-xs text-warn-700">
-              Google Drive is not connected. Connect it in Settings before checking.
+              Google Drive is not connected. Connect it in Settings before starting.
             </p>
           ) : null}
         </div>
-        <Button variant="primary" onClick={check} disabled={checking}>
-          {checking ? "Checking…" : "Check new orders"}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant={ready > 0 ? "secondary" : "primary"}
+            onClick={check}
+            disabled={checking}
+          >
+            {checking ? "Checking…" : "Check new orders"}
+          </Button>
+          {ready > 0 ? (
+            <Button variant="primary" onClick={() => act("start")} disabled={acting === "all"}>
+              Start preparing ({ready})
+            </Button>
+          ) : null}
+          {running.length > 0 ? (
+            <Button
+              variant="danger"
+              onClick={() => act("cancel")}
+              disabled={stopping || acting === "all"}
+            >
+              {stopping ? "Stopping…" : "Cancel all"}
+            </Button>
+          ) : null}
+        </div>
       </Card>
 
       <SheetsCard
@@ -238,7 +269,7 @@ export function OrdersPanel({ initial }: { initial: Payload }) {
             options={[
               { value: "all", label: `All ${data.orders.length}` },
               { value: "attention", label: `Needs attention ${counts.attention}` },
-              { value: "working", label: `In progress ${counts.working}` },
+              { value: "working", label: `To prepare ${counts.working}` },
               { value: "sheet", label: `Waiting for a sheet ${counts.sheet}` },
               { value: "done", label: `Done ${counts.done}` },
             ]}
@@ -257,8 +288,8 @@ export function OrdersPanel({ initial }: { initial: Payload }) {
 
       {data.orders.length === 0 ? (
         <Empty title="No orders yet">
-          Press Check new orders to look for orders with customer photos. Studio only looks when
-          you press it.
+          Press Check new orders to look for orders with customer photos. Nothing is prepared until
+          you press Start.
         </Empty>
       ) : (
         <>
@@ -267,8 +298,8 @@ export function OrdersPanel({ initial }: { initial: Payload }) {
               <li key={order.id}>
                 <OrderCard
                   order={order}
-                  retrying={retrying === order.id}
-                  onRetry={() => retry(order.id)}
+                  acting={acting === order.id}
+                  onAction={(action) => act(action, order.id)}
                 />
               </li>
             ))}
@@ -288,20 +319,24 @@ export function OrdersPanel({ initial }: { initial: Payload }) {
 
 function OrderCard({
   order,
-  retrying,
-  onRetry,
+  acting,
+  onAction,
 }: {
   order: OrderView;
-  retrying: boolean;
-  onRetry: () => void;
+  acting: boolean;
+  onAction: (action: "start" | "cancel" | "retry") => void;
 }) {
+  const queued = order.active && order.status === "waiting";
+
   return (
     <Card className="p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-base font-semibold text-ink-900">{order.name}</h2>
-            <Badge tone={ORDER_TONE[order.status]}>{ORDER_LABEL[order.status]}</Badge>
+            <Badge tone={ORDER_TONE[order.status]}>
+              {order.stopping ? "Stopping" : queued ? "Queued" : ORDER_LABEL[order.status]}
+            </Badge>
           </div>
           <p className="mt-0.5 text-xs text-ink-500">Placed {placed(order.createdAt)}</p>
           {order.activity ? <p className="mt-1 text-xs text-accent-700">{order.activity}</p> : null}
@@ -328,9 +363,22 @@ function OrderCard({
               Open in Drive
             </a>
           ) : null}
-          {order.status === "failed" || (order.status === "waiting" && order.error) ? (
-            <Button size="sm" onClick={onRetry} disabled={retrying}>
-              {retrying ? "Starting…" : order.status === "failed" ? "Retry" : "Try again"}
+          {order.active ? (
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => onAction("cancel")}
+              disabled={acting || order.stopping}
+            >
+              {order.stopping ? "Stopping…" : "Cancel"}
+            </Button>
+          ) : order.status === "waiting" ? (
+            <Button variant="primary" size="sm" onClick={() => onAction("start")} disabled={acting}>
+              {acting ? "Starting…" : "Start preparing"}
+            </Button>
+          ) : order.status === "failed" ? (
+            <Button size="sm" onClick={() => onAction("retry")} disabled={acting}>
+              {acting ? "Starting…" : "Retry"}
             </Button>
           ) : null}
         </div>

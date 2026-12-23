@@ -39,6 +39,10 @@ export type OrderView = {
   /** The order's page in Shopify admin. */
   shopifyUrl?: string;
   markedInShopify: boolean;
+  /** Queued or being prepared right now. */
+  active: boolean;
+  /** Cancelled, and finishing the step it was on. */
+  stopping: boolean;
   items: ItemView[];
 };
 
@@ -74,6 +78,7 @@ export function viewOrder(
   active: boolean,
   /** Shopify admin's orders address, without the order id: lets the screen link to the order. */
   adminOrdersUrl?: string,
+  stopping = false,
 ): OrderView {
   const stopped = order.status === "processing" && !active;
 
@@ -87,6 +92,8 @@ export function viewOrder(
     ...(order.driveUrl ? { driveUrl: order.driveUrl } : {}),
     ...(adminOrdersUrl ? { shopifyUrl: `${adminOrdersUrl}/${order.id}` } : {}),
     markedInShopify: order.markedInShopify,
+    active,
+    stopping,
     items: order.items.map((item) => ({
       lineId: item.lineId,
       title: item.title,

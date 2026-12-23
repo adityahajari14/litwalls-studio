@@ -40,13 +40,20 @@ import { stat } from "node:fs/promises";
 /**
  * Checking for orders, and preparing them.
  *
- * Nothing here runs by itself: `checkNewOrders` is what the "Check new orders"
- * button calls. It reads Shopify, records the orders it has not seen, and hands
- * the waiting ones to a single worker that prepares them one at a time (the
- * upscaler uses the one GPU, so more at once would only queue).
+ * Nothing here runs by itself. `checkNewOrders` ("Check new orders") reads
+ * Shopify and records the orders it has not seen. `startOrders` ("Start
+ * preparing") hands them to a single worker that prepares them one at a time
+ * (the upscaler uses the one GPU, so more at once would only queue), and
+ * `cancelOrders` ("Cancel") takes them back.
  */
 
-type Queue = { waiting: string[]; running: string | null; draining: boolean };
+type Queue = {
+  waiting: string[];
+  running: string | null;
+  draining: boolean;
+  /** The running order, once someone has asked for it to stop. */
+  cancelling?: string | null;
+};
 
 const holder = globalThis as typeof globalThis & { __litwallsOrderQueue?: Queue };
 
@@ -65,6 +72,34 @@ export function queueStatus() {
 export function isActive(orderId: string): boolean {
   const state = queue();
   return state.running === orderId || state.waiting.includes(orderId);
+}
+
+/** Whether the order was cancelled and is finishing the step it was on. */
+export function isStopping(orderId: string): boolean {
+  return queue().cancelling === orderId;
+}
+
+/** Thrown between steps to abandon a cancelled order. Not a failure. */
+class OrderCancelled extends Error {}
+
+function stopIfCancelled(orderId: string): void {
+  if (isStopping(orderId)) throw new OrderCancelled();
+}
+
+/** Start the next step of an order, unless it has been cancelled. */
+async function step(order: StudioOrder, activity: string): Promise<void> {
+  stopIfCancelled(order.id);
+  await save(order, { activity });
+}
+
+/** Put a cancelled order back to waiting, so it can be started again. */
+async function park(order: StudioOrder): Promise<void> {
+  await save(order, {
+    status: "waiting",
+    activity: undefined,
+    startedAt: undefined,
+    error: undefined,
+  });
 }
 
 const SHEETS_PREFIX = "sheets:";
@@ -109,6 +144,7 @@ async function drain(): Promise<void> {
         await failOrder(next, cause instanceof Error ? cause.message : String(cause));
       } finally {
         state.running = null;
+        state.cancelling = null;
       }
     }
   } finally {
@@ -129,13 +165,12 @@ export type CheckSummary = {
   found: number;
   /** Of those, how many Studio had not seen before. */
   added: number;
-  /** Orders handed to the worker. */
-  queued: number;
-  driveConnected: boolean;
+  /** Orders waiting to be started. */
+  ready: number;
 };
 
 /**
- * Look for orders Studio has not prepared yet, and start on them.
+ * Look for orders Studio has not prepared yet. Starts nothing.
  *
  * Only reads Shopify. Orders already known are left exactly as they are —
  * finished ones are never touched again, and failed ones wait for a Retry.
@@ -176,18 +211,62 @@ export async function checkNewOrders(): Promise<CheckSummary> {
     added += 1;
   }
 
-  const connected = await driveConnected();
+  const ready = (await listOrders()).filter(
+    (order) => order.status === "waiting" && !isActive(order.id),
+  ).length;
+
+  return { found, added, ready };
+}
+
+/* --------------------------------------------------------- start and cancel */
+
+/** Queue every waiting order, or just the one named. */
+export async function startOrders(
+  orderId?: string,
+): Promise<{ queued: number; driveConnected: boolean }> {
+  if (!(await driveConnected())) return { queued: 0, driveConnected: false };
+
   let queued = 0;
-  if (connected) {
-    for (const order of await listOrders()) {
-      if (order.status === "waiting" && !isActive(order.id)) {
-        enqueueOrder(order.id);
-        queued += 1;
-      }
+  for (const order of await listOrders()) {
+    if (orderId && order.id !== orderId) continue;
+    if (order.status !== "waiting" || isActive(order.id)) continue;
+    enqueueOrder(order.id);
+    queued += 1;
+  }
+
+  return { queued, driveConnected: true };
+}
+
+/**
+ * Cancel every queued and running order, or just the one named.
+ *
+ * A queued order simply leaves the queue. The running one stops before its next
+ * step (an upscale or an upload cannot be cut off half way) and goes back to
+ * waiting, keeping the items it had finished. Sheet runs are left alone.
+ */
+export async function cancelOrders(orderId?: string): Promise<{ cancelled: number }> {
+  const state = queue();
+  const wanted = (id: string) => !id.startsWith(SHEETS_PREFIX) && (!orderId || id === orderId);
+
+  const dropped = state.waiting.filter(wanted);
+  state.waiting = state.waiting.filter((id) => !wanted(id));
+
+  let cancelled = dropped.length;
+  if (state.running && wanted(state.running) && state.cancelling !== state.running) {
+    state.cancelling = state.running;
+    cancelled += 1;
+  }
+
+  // Queued orders are normally "waiting" already. One queued by the catch-up can
+  // still say "done" with a new line to prepare, and would have no Start button.
+  for (const id of dropped) {
+    const order = await readOrder(id);
+    if (order && order.status !== "waiting" && order.items.some((item) => item.status === "waiting")) {
+      await park(order);
     }
   }
 
-  return { found, added, queued, driveConnected: connected };
+  return { cancelled };
 }
 
 /**
@@ -345,7 +424,7 @@ export async function processOrder(orderId: string): Promise<void> {
     await save(order, {
       status: "waiting",
       activity: undefined,
-      error: "Google Drive is not connected. Connect it in Settings, then check again.",
+      error: "Google Drive is not connected. Connect it in Settings, then start it again.",
     });
     return;
   }
@@ -367,9 +446,18 @@ export async function processOrder(orderId: string): Promise<void> {
 
     await save(order);
     try {
+      stopIfCancelled(order.id);
       item.status = await prepareItem(order, item, position, folderName);
       item.error = undefined;
     } catch (cause) {
+      if (cause instanceof OrderCancelled) {
+        // Returns early: no sorting of uploads or Shopify marking for a
+        // half-prepared order.
+        item.warnings = [];
+        await clearWorkFiles(order.id);
+        await park(order);
+        return;
+      }
       item.status = "failed";
       item.error = cause instanceof Error ? cause.message : String(cause);
       console.error(`[orders] ${order.name} ${item.title}: ${item.error}`);
@@ -417,7 +505,7 @@ async function prepareCatalogue(
   }
   if (!item.printFolderId) throw new Error("This poster has no Drive folder link.");
 
-  await save(order, { activity: `${item.title}: finding the ${item.sizeLabel} print` });
+  await step(order, `${item.title}: finding the ${item.sizeLabel} print`);
   const listed = await listFolderFiles(item.printFolderId);
   if (!listed.ok) throw new Error(listed.error);
 
@@ -467,10 +555,10 @@ async function prepareItem(
   const work = join(orderDir(order.id), "work", String(position + 1));
   const label = `${order.name} ${item.title}`;
 
-  await save(order, { activity: `${item.title}: downloading the photo` });
+  await step(order, `${item.title}: downloading the photo`);
   const original = await downloadArtwork(photo.url, work);
 
-  await save(order, { activity: `${item.title}: preparing the ${item.sizeLabel} print` });
+  await step(order, `${item.title}: preparing the ${item.sizeLabel} print`);
   const rendered = await renderOrderPhoto({
     sourcePath: original.path,
     workDir: join(work, "scratch"),
@@ -493,9 +581,7 @@ async function prepareItem(
 
   const names: string[] = [];
   for (const [index, upload] of uploads.entries()) {
-    await save(order, {
-      activity: `${item.title}: uploading ${index + 1} of ${uploads.length} to Drive`,
-    });
+    await step(order, `${item.title}: uploading ${index + 1} of ${uploads.length} to Drive`);
 
     const bytes = (await stat(upload.path)).size;
     const existing = await findFile(upload.name, folder.value, bytes);
@@ -558,10 +644,10 @@ async function preparePhotoSet(
     const work = join(orderDir(order.id), "work", String(position + 1), number);
 
     try {
-      await save(order, { activity: `${where}, downloading` });
+      await step(order, `${where}, downloading`);
       const original = await downloadArtwork(photo.url, work);
 
-      await save(order, { activity: `${where}, preparing the print` });
+      await step(order, `${where}, preparing the print`);
       const relative = poolRelativePath(item.format, order.id, position, photo.index);
       const outPath = poolAbsolutePath(relative);
       const rendered = await renderPhotoPrint({
@@ -579,7 +665,7 @@ async function preparePhotoSet(
         { path: outPath, name: `print-${number}.png`, mime: "image/png" },
       ];
       for (const upload of uploads) {
-        await save(order, { activity: `${where}, uploading ${upload.name}` });
+        await step(order, `${where}, uploading ${upload.name}`);
         const bytes = (await stat(upload.path)).size;
         const existing = await findFile(upload.name, folder.value, bytes);
         if (!existing.ok) throw new Error(existing.error);
@@ -597,6 +683,7 @@ async function preparePhotoSet(
 
       prints.push({ index: photo.index, file: relative, copies: item.quantity, sheeted: 0 });
     } catch (cause) {
+      if (cause instanceof OrderCancelled) throw cause;
       throw new Error(
         `Photo ${slot + 1} of ${total}: ${cause instanceof Error ? cause.message : String(cause)}`,
       );

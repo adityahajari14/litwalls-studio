@@ -10,9 +10,9 @@ export const dynamic = "force-dynamic";
 /**
  * Customer orders that came with their own photos.
  *
- * Studio does not watch Shopify. Pressing "Check new orders" looks once, and
- * everything found is prepared at the size the customer bought and filed to
- * Drive, order by order. Retro and mini prints wait here until "Make sheets"
+ * Studio does not watch Shopify. Pressing "Check new orders" looks once;
+ * "Start preparing" then prepares what was found at the size the customer bought
+ * and files it to Drive, order by order. Retro and mini prints wait here until "Make sheets"
  * puts them on 11.5 × 17.5 sheets, several orders to a sheet.
  */
 export default async function OrdersPage() {

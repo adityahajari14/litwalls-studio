@@ -3,9 +3,8 @@ import { checkNewOrders } from "@/lib/orders/process";
 /**
  * The "Check new orders" button.
  *
- * Reads Shopify, records the orders Studio has not seen, and starts preparing
- * them in the background. Returns at once with what it found; progress shows on
- * the Orders screen.
+ * Reads Shopify and records the orders Studio has not seen. Nothing is prepared
+ * until "Start preparing" is pressed.
  */
 export async function POST() {
   try {

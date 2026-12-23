@@ -47,6 +47,12 @@ export async function finishOrder(order: StudioOrder): Promise<void> {
     await save(order, { status: "failed", activity: undefined, startedAt: undefined });
     return;
   }
+  // Lines not prepared yet: a cancelled order whose photo prints have since gone
+  // on a sheet. It must not be called ready.
+  if (order.items.some((item) => item.status === "waiting")) {
+    await save(order, { status: "waiting", activity: undefined, startedAt: undefined });
+    return;
+  }
   if (waiting) {
     await save(order, { status: "partial", activity: undefined, startedAt: undefined });
     return;

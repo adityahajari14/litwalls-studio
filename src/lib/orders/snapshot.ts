@@ -4,7 +4,7 @@ import { driveConnected } from "@/lib/drive/auth";
 import { PHOTO_FORMATS } from "@/lib/orders/photo-formats";
 import { summarisePool } from "@/lib/orders/pool-plan";
 import { listSheets } from "@/lib/orders/pool-store";
-import { isActive, queueStatus } from "@/lib/orders/process";
+import { isActive, isStopping, queueStatus } from "@/lib/orders/process";
 import { sheetJobState } from "@/lib/orders/sheets";
 import { listOrders } from "@/lib/orders/store";
 import { viewOrder, type OrdersPayload } from "@/lib/orders/view";
@@ -31,7 +31,9 @@ export async function ordersSnapshot(): Promise<OrdersPayload> {
   return {
     driveConnected: connected,
     queue: queueStatus(),
-    orders: orders.map((order) => viewOrder(order, isActive(order.id), adminOrdersUrl())),
+    orders: orders.map((order) =>
+      viewOrder(order, isActive(order.id), adminOrdersUrl(), isStopping(order.id)),
+    ),
     pool: summarisePool(orders),
     sheetJob: { ...sheetJobState() },
     sheets: sheets.slice(0, RECENT_SHEETS).map((sheet) => ({
