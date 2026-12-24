@@ -14,22 +14,28 @@ import {
   SHEET_PIXELS,
   setSize,
 } from "../src/lib/orders/photo-formats.ts";
-import { collectPool, summarisePool } from "../src/lib/orders/pool-plan.ts";
+import { PAPERS, PIECE_IDS, PIECES, type PieceId } from "../src/lib/orders/pieces.ts";
+import { collectPrints } from "../src/lib/orders/pool-plan.ts";
 import { renderPhotoPrint } from "../src/lib/orders/render.ts";
-import { renderSheet, sheetOverlay } from "../src/lib/orders/sheet-draw.ts";
+import { drawSheet, sheetOverlay } from "../src/lib/orders/sheet-draw.ts";
 import {
-  assignSheets,
   cutMarks,
-  labelBox,
   labelRect,
+  labelSize,
   labelText,
-  packingList,
+  packRows,
+  paperMargin,
+  planSheets,
+  roomLeft,
+  rowSpec,
+  rowsFit,
   safeMarginPixels,
-  sheetGrid,
-  MARK_REACH,
-  type PoolCell,
+  sheetCapacity,
+  sheetPieces,
   type Rect,
+  type Sheet,
 } from "../src/lib/orders/sheet-layout.ts";
+import { printNote, sheetFiles } from "../src/lib/orders/sheets.ts";
 import { itemFolderName } from "../src/lib/orders/process.ts";
 import type { StudioOrder } from "../src/lib/orders/types.ts";
 
@@ -87,37 +93,69 @@ test("the photo window is what the border leaves, measured as the storefront doe
   }
 });
 
-/* ------------------------------------------------------------------- layout */
+/* ------------------------------------------------------------------- pieces */
 
-test("inside the 0.2 in safe margin a sheet holds 18 pocket, 12 retro and 4 A6 prints", () => {
-  assert.equal(sheetGrid("mini").capacity, 18);
-  assert.equal(sheetGrid("retro-35x42").capacity, 12);
-  assert.equal(sheetGrid("retro-a6").capacity, 4);
+const MM = 300 / 25.4;
+const mm = (pixels: number) => pixels / MM;
+
+test("posters keep their full artwork, with the white border outside it", () => {
+  for (const [id, width, height, border] of [
+    ["A5", 148, 210, 3],
+    ["A4", 210, 297, 4],
+    ["A3", 297, 420, 6],
+  ] as const) {
+    const piece = PIECES[id];
+    assert.ok(Math.abs(mm(piece.art.width) - width) < 0.1, `${id} width`);
+    assert.ok(Math.abs(mm(piece.art.height) - height) < 0.1, `${id} height`);
+    assert.ok(Math.abs(mm(piece.border) - border) < 0.1, `${id} border`);
+    // Matches the 13 × 19, whose border is 2% of its artwork.
+    assert.ok(Math.abs(piece.border / piece.art.width - 0.02) < 0.0015, `${id} proportion`);
+    // Split panels are sold without a border.
+    assert.equal(PIECES[`${id}-panel`].border, 0);
+    assert.deepEqual(PIECES[`${id}-panel`].art, piece.art);
+  }
+  assert.deepEqual(PIECES["13x19"].art, { width: 3750, height: 5550 });
+  assert.equal(PIECES["13x19"].border, 0);
 });
 
-test("pocket prints are turned a quarter turn because that fits two more", () => {
-  const mini = sheetGrid("mini");
-  assert.equal(mini.rotated, true);
-  assert.deepEqual(mini.cells[0].width, 1050);
-  assert.deepEqual(mini.cells[0].height, 750);
-  assert.equal(sheetGrid("retro-35x42").rotated, false);
-  assert.equal(sheetGrid("retro-a6").rotated, false);
+test("only retro and mini prints go on 12 × 18; every poster goes on 13 × 19", () => {
+  for (const id of PIECE_IDS) {
+    const photo = id === "mini" || id.startsWith("retro");
+    assert.equal(PIECES[id].paper, photo ? "12x18" : "13x19", id);
+  }
 });
 
-test("with no margin the paper holds 21 pocket (turned) and 6 A6", () => {
-  assert.equal(sheetGrid("mini", 0).capacity, 21);
-  assert.equal(sheetGrid("retro-a6", 0).capacity, 6);
+test("a sheet of one kind holds what was promised", () => {
+  const promised: Partial<Record<PieceId, number>> = {
+    mini: 18,
+    "retro-35x42": 12,
+    "retro-a6": 4,
+    A5: 4,
+    A4: 2,
+    A3: 1,
+    "13x19": 1,
+    "A4-panel": 2,
+    "A3-panel": 1,
+  };
+  for (const [id, count] of Object.entries(promised)) {
+    assert.equal(sheetCapacity(id as PieceId), count, id);
+  }
+  assert.equal(rowSpec("mini").turned, true);
+  assert.equal(rowSpec("A4").turned, true);
+  assert.equal(rowSpec("A5").turned, false);
 });
 
-test("the margin can be set from the environment, and nonsense is ignored", () => {
+test("the margin can be set from the environment, nonsense is ignored, and posters have none", () => {
   const saved = process.env.ORDERS_SHEET_MARGIN_IN;
   try {
     delete process.env.ORDERS_SHEET_MARGIN_IN;
     assert.equal(safeMarginPixels(), 60);
     process.env.ORDERS_SHEET_MARGIN_IN = "0.25";
-    assert.equal(safeMarginPixels(), 75);
+    assert.equal(paperMargin("12x18"), 75);
+    assert.equal(paperMargin("13x19"), 0);
     process.env.ORDERS_SHEET_MARGIN_IN = "0";
-    assert.equal(safeMarginPixels(), 0);
+    assert.equal(sheetCapacity("mini"), 21);
+    assert.equal(sheetCapacity("retro-a6"), 6);
     for (const bad of ["abc", "-1", "5", ""]) {
       process.env.ORDERS_SHEET_MARGIN_IN = bad;
       assert.equal(safeMarginPixels(), 60, `"${bad}" should be ignored`);
@@ -128,183 +166,209 @@ test("the margin can be set from the environment, and nonsense is ignored", () =
   }
 });
 
-for (const id of PHOTO_FORMAT_IDS) {
-  test(`${id}: prints are inside the sheet, apart, and have room for their order numbers`, () => {
-    const grid = sheetGrid(id);
-    assert.equal(grid.cells.length, grid.capacity);
+/* ------------------------------------------------------------------- layout */
 
-    for (const cell of grid.cells) {
-      assert.ok(cell.x >= 0 && cell.y >= 0);
-      assert.ok(cell.x + cell.width <= SHEET_PIXELS.width);
-      assert.ok(cell.y + cell.height <= SHEET_PIXELS.height);
-    }
-    grid.cells.forEach((a, i) => {
-      grid.cells.slice(i + 1).forEach((b) => assert.ok(!overlaps(a, b), "prints overlap"));
-    });
+type Entry = { piece: PieceId; label: string };
 
-    // The longest order number we expect still fits beside every print, clear of
-    // every print and inside the sheet.
-    const text = labelText("#100234");
-    assert.ok(labelBox(text).height <= grid.print.height);
-    for (const cell of grid.cells) {
-      const label = labelRect(cell, text);
-      assert.ok(label.x >= 0, "label off the sheet");
-      for (const other of grid.cells) assert.ok(!overlaps(label, other), "label inside a print");
-    }
-  });
-
-  test(`${id}: nothing is closer to the paper edge than the safe margin`, () => {
-    const grid = sheetGrid(id);
-    const m = grid.margin;
-    assert.ok(m > 0);
-    const inside = (rect: Rect) =>
-      rect.x >= m &&
-      rect.y >= m &&
-      rect.x + rect.width <= SHEET_PIXELS.width - m &&
-      rect.y + rect.height <= SHEET_PIXELS.height - m;
-
-    for (const cell of grid.cells) {
-      assert.ok(inside(cell), "a print is in the margin");
-      assert.ok(inside(labelRect(cell, labelText("#100234"))), "an order number is in the margin");
-    }
-    for (const mark of cutMarks(grid, grid.capacity)) {
-      assert.ok(inside(mark), "a cut mark is in the margin");
-    }
-    assert.ok(MARK_REACH > 0);
-  });
-
-  test(`${id}: no cut mark or number is drawn on a print's own area except where prints touch`, () => {
-    const grid = sheetGrid(id);
-    const marks = cutMarks(grid, grid.capacity);
-    const touching = grid.gapY === 0;
-
-    for (const mark of marks) {
-      const inside = grid.cells.some((cell) => overlaps(mark, cell));
-      if (!inside) continue;
-      // Only a boundary line between rows that touch may sit on a print, and it
-      // is hidden because prints are laid over the marks.
-      assert.ok(touching, "a mark lies on a print");
-      assert.equal(mark.height, 2, "only a horizontal boundary line may");
-    }
-  });
+function prints(spec: Partial<Record<PieceId, number>>): Entry[] {
+  return Object.entries(spec).flatMap(([piece, count]) =>
+    Array.from({ length: count }, () => ({
+      piece: piece as PieceId,
+      // The longest label expected, so a clash shows here.
+      label: piece.endsWith("-panel") ? "#100234 2/3" : "#100234",
+    })),
+  );
 }
 
-test("rows are separated where there is room and touch where there is not", () => {
-  assert.ok(sheetGrid("mini").gapY >= 30);
-  assert.equal(sheetGrid("retro-35x42").gapY, 0);
-  // A6 loses its third row to the margin, which leaves plenty of room.
-  assert.ok(sheetGrid("retro-a6").gapY >= 30);
-  // Without the margin A6 fills the paper's height and its rows touch again.
-  assert.equal(sheetGrid("retro-a6", 0).gapY, 0);
-});
+/** The rules every sheet has to keep, whatever is on it. */
+function checkSheet(sheet: Sheet<Entry>, what: string) {
+  const { width, height } = PAPERS[sheet.paper].pixels;
+  const m = paperMargin(sheet.paper);
+  const inside = (r: Rect) =>
+    r.x >= m && r.y >= m && r.x + r.width <= width - m && r.y + r.height <= height - m;
 
-test("every gutter is wide enough for an order number and its cut marks", () => {
-  for (const id of PHOTO_FORMAT_IDS) {
-    // 28 px of number, 6 clear of the print, and a 2 px mark on the neighbour's edge.
-    assert.ok(sheetGrid(id).gapX >= 38, `${id} gutter is ${sheetGrid(id).gapX}px`);
+  const placed = sheetPieces(sheet);
+  const cells = placed.map(({ cell }) => cell);
+  cells.forEach((cell, i) => {
+    assert.ok(inside(cell), `${what}: a piece is outside the printable area`);
+    cells.slice(i + 1).forEach((other) => assert.ok(!overlaps(cell, other), `${what}: pieces overlap`));
+  });
+
+  const labels = placed
+    .filter(({ piece }) => !PIECES[piece].fullSheet)
+    .map(({ entry, cell }) => labelRect(sheet.paper, cell, labelText(entry.label)));
+  labels.forEach((label, i) => {
+    assert.ok(inside(label), `${what}: an order number is outside the printable area`);
+    for (const cell of cells) assert.ok(!overlaps(label, cell), `${what}: an order number is on a piece`);
+    labels.slice(i + 1).forEach((other) => assert.ok(!overlaps(label, other), `${what}: order numbers overlap`));
+  });
+
+  const touching = sheet.rows.some((row) => row.touching);
+  for (const mark of cutMarks(sheet)) {
+    assert.ok(inside(mark), `${what}: a cut mark is outside the printable area`);
+    for (const label of labels) assert.ok(!overlaps(mark, label), `${what}: a cut mark runs through a number`);
+    if (cells.some((cell) => overlaps(mark, cell))) {
+      // Only a boundary between touching rows may sit on a piece, which hides it.
+      assert.ok(sheet.paper === "12x18" && touching && mark.height === 2, `${what}: a cut mark is on a piece`);
+    }
+  }
+
+  // Every piece that is cut out can be: a mark shows for each of its four edges.
+  for (const row of sheet.rows) {
+    if (PIECES[row.spec.piece].fullSheet) continue;
+    const seen = cutMarks(sheet).filter((mark) => mark.width > 0);
+    for (const { cell } of row.placed) {
+      for (const x of [cell.x - 2, cell.x + cell.width]) {
+        // A neighbouring row that lines up carries the same cut.
+        assert.ok(
+          seen.some(
+            (mark) =>
+              mark.x === x &&
+              (mark.y < cell.y || mark.y + mark.height > cell.y + cell.height || mark.height > cell.height - 1),
+          ),
+          `${what}: no mark for a side cut`,
+        );
+      }
+      for (const y of [cell.y, cell.y + cell.height]) {
+        assert.ok(
+          seen.some((mark) => mark.height === 2 && Math.abs(mark.y - y) <= 2),
+          `${what}: no mark for a top or bottom cut`,
+        );
+      }
+    }
+  }
+}
+
+test("every mix of prints keeps the rules and loses nothing", () => {
+  const mixes: Partial<Record<PieceId, number>>[] = [];
+  for (const a6 of [0, 1, 2, 5]) {
+    for (const retro of [0, 1, 3, 10, 13]) {
+      for (const mini of [0, 1, 9, 20]) mixes.push({ "retro-a6": a6, "retro-35x42": retro, mini });
+    }
+  }
+  for (const A5 of [0, 1, 3, 4]) {
+    for (const A4 of [0, 1, 2]) {
+      for (const panel of [0, 3]) mixes.push({ A5, A4, A3: 1, "A4-panel": panel, "13x19": 1 });
+    }
+  }
+  mixes.push({ "A3-panel": 3, "13x19-panel": 3, "A5-panel": 3, A5: 1 });
+
+  for (const mix of mixes) {
+    const input = prints(mix);
+    const sheets = planSheets(input);
+    sheets.forEach((sheet) => checkSheet(sheet, JSON.stringify(mix)));
+
+    const out = sheets.flatMap((sheet) => sheetPieces(sheet).map(({ entry }) => entry));
+    assert.equal(out.length, input.length, "a print was lost or doubled");
+    assert.equal(new Set(out).size, input.length, "a print was used twice");
   }
 });
 
-test("a partly filled sheet only marks the prints it has", () => {
-  const grid = sheetGrid("retro-35x42");
-  const full = cutMarks(grid, grid.capacity);
-  const few = cutMarks(grid, 2);
-  assert.ok(few.length < full.length);
-  assert.equal(cutMarks(grid, 0).length, 0);
-});
-
-test("only digits and # make it into an order number", () => {
-  assert.equal(labelText("#1012"), "#1012");
-  assert.equal(labelText("Order #1012!"), "#1012");
-});
-
-/* ----------------------------------------------------------- dealing to sheets */
-
-function cells(spec: Record<string, number>, rankOf?: (name: string) => number): PoolCell[] {
-  const out: PoolCell[] = [];
-  Object.entries(spec).forEach(([name, count], rank) => {
-    for (let photo = 0; photo < count; photo += 1) {
-      out.push({
-        orderId: name.slice(1),
-        orderName: name,
-        orderRank: rankOf ? rankOf(name) : rank,
-        photo,
-        printKey: `${name}:${photo}`,
-      });
-    }
-  });
-  return out;
-}
-
-test("orders stay together where they fit", () => {
-  const sheets = assignSheets(cells({ "#1": 5, "#2": 5, "#3": 5, "#4": 5 }), 12);
-  // 20 prints, capacity 12: two sheets, and the orders that fit whole stay whole.
-  assert.equal(sheets.length, 2);
-  const split = new Set<string>();
-  for (const sheet of sheets) {
-    const names = new Set(sheet.map((cell) => cell.orderName));
-    names.forEach((name) => {
-      const here = sheet.filter((cell) => cell.orderName === name).length;
-      if (here !== 5) split.add(name);
-    });
+test("kinds that do not line up are never left without room for their own marks", () => {
+  for (const mix of [{ "retro-a6": 2, "retro-35x42": 6, mini: 3 }, { "retro-a6": 4, mini: 6 }]) {
+    const [sheet, ...rest] = planSheets(prints(mix));
+    assert.equal(rest.length, 0);
+    assert.ok(sheet.rows.length > 1);
+    for (const row of sheet.rows) assert.ok(row.above >= 20 && row.below >= 20);
   }
-  // Four orders of five over two 12-print sheets: at most one has to be split.
-  assert.ok(split.size <= 2);
 });
 
-test("the number of sheets is never more than the paper needs", () => {
-  // Three orders of 5 on 6-print sheets: keeping them whole would cost 3 sheets,
-  // but 15 prints need only 3 ... and 5+5+5 with capacity 6 would waste; check 2 orders.
-  const sheets = assignSheets(cells({ "#1": 5, "#2": 5, "#3": 2 }), 6);
-  assert.equal(sheets.length, 2);
-  assert.equal(
-    sheets.reduce((sum, sheet) => sum + sheet.length, 0),
-    12,
-  );
-  for (const sheet of sheets) assert.ok(sheet.length <= 6);
+test("an A4 and two A5 share a sheet, and so do retro and mini", () => {
+  assert.equal(planSheets(prints({ A4: 1, A5: 2 })).length, 1);
+  assert.equal(planSheets(prints({ "retro-35x42": 6, mini: 9 })).length, 1);
+  // Order #1009: 15 A4, six 13 × 19 panels and 10 retro.
+  const sheets = planSheets(prints({ A4: 15, "13x19-panel": 6, "retro-35x42": 10 }));
+  assert.equal(sheets.filter((sheet) => sheet.paper === "13x19").length, 14);
+  assert.equal(sheets.filter((sheet) => sheet.paper === "12x18").length, 1);
 });
 
-test("an order bigger than a sheet fills whole sheets and the rest is placed like any other", () => {
-  // An A6 set of 10 is 6 + 4.
-  const sheets = assignSheets(cells({ "#1": 10 }), 6);
-  assert.deepEqual(
-    sheets.map((sheet) => sheet.length).sort(),
-    [4, 6],
-  );
+test("rows go on the fewest sheets they can", () => {
+  const specs = (["retro-a6", "retro-35x42", "mini"] as const).map(rowSpec);
+  // Taking the tallest that fits each time needs 3 sheets for these 12 rows.
+  assert.equal(packRows(specs, [0, 2, 10]).length, 2);
+
+  for (const counts of [[3, 5, 7], [0, 4, 13], [2, 2, 4], [1, 0, 0]]) {
+    const sheets = packRows(specs, counts);
+    counts.forEach((count, i) =>
+      assert.equal(sheets.reduce((sum, sheet) => sum + sheet[i], 0), count),
+    );
+    for (const sheet of sheets) {
+      assert.ok(rowsFit(specs.flatMap((spec, i) => Array(sheet[i]).fill(spec))));
+    }
+  }
 });
 
-test("nothing is lost or doubled", () => {
-  const input = cells({ "#1": 7, "#2": 3, "#3": 12, "#4": 1 });
-  const sheets = assignSheets(input, 5);
-  const out = sheets.flat().map((cell) => cell.printKey).sort();
-  assert.deepEqual(out, input.map((cell) => cell.printKey).sort());
-  assert.equal(sheets.length, Math.ceil(input.length / 5));
+test("a very large job is still worked out, and tightly", () => {
+  const sheets = planSheets(prints({ mini: 1800, "retro-35x42": 1200, "retro-a6": 400 }));
+  assert.equal(sheets.flatMap(sheetPieces).length, 3400);
+  assert.ok(sheets.length <= 300, `${sheets.length} sheets`);
 });
 
-test("older orders come first within a sheet, an order's photos in order", () => {
-  const [sheet] = assignSheets(cells({ "#9": 2, "#3": 2 }, (name) => (name === "#3" ? 0 : 1)), 12);
-  assert.deepEqual(
-    sheet.map((cell) => `${cell.orderName}/${cell.photo}`),
-    ["#3/0", "#3/1", "#9/0", "#9/1"],
-  );
+test("a sheet says what it still has room for", () => {
+  const room = (mix: Partial<Record<PieceId, number>>) =>
+    Object.fromEntries(roomLeft(planSheets(prints(mix))[0]).map(({ piece, count }) => [piece, count]));
+  assert.deepEqual(room({ A4: 1 }), { A5: 2, A4: 1 });
+  assert.deepEqual(room({ A4: 2 }), {});
+  assert.deepEqual(room({ A5: 3 }), { A5: 1 });
+  assert.equal(room({ mini: 1 }).mini, 17);
 });
 
 test("no sheets for no prints", () => {
-  assert.deepEqual(assignSheets([], 12), []);
+  assert.deepEqual(planSheets([]), []);
 });
 
-test("the packing list names orders and counts, nothing about the customer", () => {
-  const text = packingList({
-    sheetNumber: 12,
-    formatId: "retro-35x42",
-    cells: [{ orderName: "#1012" }, { orderName: "#1012" }, { orderName: "#1015" }],
-    made: new Date("2026-12-15T10:00:00Z"),
-  });
-  assert.match(text, /Sheet 0012 - Retro 3.5″ × 4.2″/);
-  assert.match(text, /3 of 12 prints/);
-  assert.match(text, /Row 1: {2}#1012 {3}#1012 {3}#1015/);
-  assert.match(text, /#1012: 2 prints/);
-  assert.match(text, /#1015: 1 print\n/);
+test("a 13 × 19 has no marks and no number, since it is the whole file", () => {
+  const [sheet] = planSheets(prints({ "13x19": 1 }));
+  assert.deepEqual(cutMarks(sheet), []);
+  assert.doesNotMatch(sheetOverlay(sheet), /M\d/);
+  assert.deepEqual(sheetPieces(sheet)[0].art, { x: 0, y: 0, width: 3750, height: 5550 });
+});
+
+test("a label is drawn from the characters the dot font has", () => {
+  assert.equal(labelText("#1012"), "#1012");
+  assert.equal(labelText("Order #1012!"), "#1012");
+  assert.equal(labelText("#1012 2/3"), "#1012 2/3");
+  assert.ok(labelSize("#1012 2/3").length > labelSize("#1012").length);
+});
+
+/* --------------------------------------------------------- names and the note */
+
+const entry = (piece: PieceId, orderName: string, over: object = {}) => ({
+  piece,
+  orderId: orderName.slice(1),
+  orderName,
+  label: orderName,
+  title: "Ferrari F1 #37 | F1 Posters",
+  file: "x.png",
+  ...over,
+});
+
+test("sheet files are numbered per paper, and a 13 × 19 is named for its order", () => {
+  const sheets = planSheets([
+    entry("mini", "#1012"),
+    entry("A4", "#1013"),
+    entry("13x19-panel", "#1009", { panel: 2 }),
+  ]);
+  assert.deepEqual(sheetFiles(sheets), [
+    "12x18 paper/12x18-01.jpg",
+    "13x19 paper/13x19-01.jpg",
+    "13x19 paper/13x19-02 - #1009 - Ferrari F1 #37 (panel 2 of 3).jpg",
+  ]);
+});
+
+test("the note tells the printer how to print, and has order numbers only", () => {
+  const note = printNote(
+    7,
+    planSheets([entry("mini", "#1012"), entry("A4", "#1013"), entry("A4", "#1014"), entry("A3", "#1014")]),
+    new Date("2026-12-24T10:00:00Z"),
+  );
+  assert.match(note, /print job 0007 - 24 Dec 2026/);
+  assert.match(note, /1 sheet on 12 x 18 inch paper/);
+  assert.match(note, /2 sheets on 13 x 19 inch paper/);
+  assert.match(note, /at 100% \(actual size\), centred/);
+  assert.match(note, /Row 1 \(A4\): {2}#1013/);
+  assert.match(note, /Row 2 \(A4\): {2}#1014/);
+  assert.match(note, /Mini Pocket 2\.5" x 3\.5"/);
 });
 
 /* ------------------------------------------------------------- order → pool */
@@ -497,39 +561,33 @@ function pooled(over: {
   };
 }
 
-test("the pool is what is made but not yet on a sheet, one cell per copy", () => {
+test("the waiting prints are what is made but not on a sheet, one per copy, oldest order first", () => {
   const orders = [
     pooled({ id: "2", name: "#2", createdAt: "2026-12-11T00:00:00Z", format: "mini", prints: [{ index: 0, copies: 2 }, { index: 1, copies: 1 }] }),
     pooled({ id: "1", name: "#1", createdAt: "2026-12-10T00:00:00Z", format: "mini", prints: [{ index: 0, copies: 1, sheeted: 1 }, { index: 1, copies: 3, sheeted: 1 }] }),
     pooled({ id: "3", name: "#3", createdAt: "2026-12-12T00:00:00Z", format: "retro-a6", prints: [{ index: 0, copies: 1 }], status: "done" }),
   ];
-  const pool = collectPool(orders);
+  const waiting = collectPrints(orders);
 
-  assert.equal(pool.get("mini")?.length, 5); // #2: 3, #1: 2 left of one print
-  assert.equal(pool.get("retro-a6"), undefined); // done: nothing waiting
-  assert.equal(pool.get("mini")?.[0].cell.orderName, "#1"); // oldest first
+  // #1 has two copies of one print left, #2 has three prints, #3 is done.
+  assert.deepEqual(waiting.map((print) => print.orderName), ["#1", "#1", "#2", "#2", "#2"]);
+  // Prints from before jobs do not say what they are; their item does.
+  assert.ok(waiting.every((print) => print.piece === "mini"));
 });
 
-test("the summary says how many full sheets and what is left over", () => {
-  const order = pooled({
-    id: "1",
-    name: "#1",
-    createdAt: "2026-12-10T00:00:00Z",
-    format: "retro-a6",
-    prints: [{ index: 0, copies: 10 }],
-  });
-  assert.deepEqual(summarisePool([order]), [
-    {
-      formatId: "retro-a6",
-      label: "Retro A6",
-      prints: 10,
-      orders: 1,
-      capacity: 4,
-      fullSheets: 2,
-      leftover: 2,
-    },
-  ]);
-  assert.deepEqual(summarisePool([]), []);
+test("two copies of a split come out as two whole sets, each panel numbered", () => {
+  const order = pooled({ id: "1", name: "#1009", createdAt: "2026-12-10T00:00:00Z", format: "mini", prints: [] });
+  order.items[0].prints = [0, 1, 2].map((index) => ({
+    index,
+    piece: "A4-panel" as const,
+    file: `A4-panel/1-${index}.png`,
+    copies: 2,
+    sheeted: 0,
+  }));
+  assert.deepEqual(
+    collectPrints([order]).map((print) => print.label),
+    ["#1009 1/3", "#1009 2/3", "#1009 3/3", "#1009 1/3", "#1009 2/3", "#1009 3/3"],
+  );
 });
 
 /* ------------------------------------------------------------------- images */
@@ -576,103 +634,125 @@ test("a photo print is the photo in its window on a white border, true size", as
   assert.ok(inside.r > 180 && inside.g < 80);
 });
 
-test("a sheet puts the prints where the layout says, over the marks, with nothing else on them", async () => {
-  const red = join(dir, "red.png");
-  const grid = sheetGrid("retro-35x42");
-  await sharp({ create: { width: grid.print.width, height: grid.print.height, channels: 3, background: { r: 200, g: 20, b: 20 } } })
-    .png()
-    .toFile(red);
-
-  const out = join(dir, "sheet.jpg");
-  await renderSheet({
-    formatId: "retro-35x42",
-    prints: [
-      { file: red, orderName: "#1012" },
-      { file: red, orderName: "#1012" },
-      { file: red, orderName: "#1015" },
-    ],
-    outPath: out,
-  });
-
-  const meta = await sharp(out).metadata();
-  assert.equal(meta.width, 3450);
-  assert.equal(meta.height, 5250);
-  assert.equal(meta.density, 300);
-
-  const { data, info } = await sharp(out).raw().toBuffer({ resolveWithObject: true });
-  const at = (x: number, y: number) => {
-    const i = (y * info.width + x) * info.channels;
-    return [data[i], data[i + 1], data[i + 2]];
-  };
-
-  // Every pixel well inside a placed print is print red; an unused cell is paper white.
-  for (const cell of grid.cells.slice(0, 3)) {
-    const [r, g, b] = at(cell.x + 5, cell.y + 5);
-    assert.ok(r > 170 && g < 60 && b < 60, "print pixel overwritten");
-    const [r2, g2] = at(cell.x + cell.width - 5, cell.y + cell.height - 5);
-    assert.ok(r2 > 170 && g2 < 60, "print corner overwritten");
-  }
-  const spare = grid.cells[5];
-  assert.deepEqual(at(spare.x + 100, spare.y + 100), [255, 255, 255]);
-
-  // A cut mark shows in the gutter left of the first print, and an order number beside it.
-  const first = grid.cells[0];
-  const gutter = at(first.x - 2, first.y + 100);
-  assert.ok(gutter[0] < 200, "no cut mark in the gutter");
-});
-
-test("the overlay has no marks when no prints", () => {
-  assert.doesNotMatch(sheetOverlay("mini", []), /M\d/);
-});
-
-test("too many prints for one sheet is refused", async () => {
-  const file = join(dir, "red.png");
-  await assert.rejects(
-    renderSheet({
-      formatId: "retro-a6",
-      prints: Array.from({ length: 7 }, () => ({ file, orderName: "#1" })),
-      outPath: join(dir, "too-many.jpg"),
-    }),
-    /do not fit/,
-  );
-});
-
-test("pocket prints are turned on the sheet, each in its own cell", async () => {
-  // A pocket print with a red left edge and a blue right edge, so the turn shows.
-  const print = join(dir, "pocket.png");
-  const g = sheetGrid("mini");
-  await sharp({
-    create: { width: g.print.width, height: g.print.height, channels: 3, background: { r: 0, g: 0, b: 200 } },
+/** Red left third, blue the rest: shows which way round an image ended up. */
+async function flag(name: string, width: number, height: number): Promise<string> {
+  const path = join(dir, name);
+  const red = await sharp({
+    create: { width: Math.round(width / 3), height, channels: 3, background: { r: 200, g: 0, b: 0 } },
   })
-    .composite([
-      {
-        input: await sharp({
-          create: { width: 100, height: g.print.height, channels: 3, background: { r: 200, g: 0, b: 0 } },
-        })
-          .png()
-          .toBuffer(),
-        left: 0,
-        top: 0,
-      },
-    ])
     .png()
-    .toFile(print);
+    .toBuffer();
+  await sharp({ create: { width, height, channels: 3, background: { r: 0, g: 0, b: 200 } } })
+    .composite([{ input: red, left: 0, top: 0 }])
+    .png({ compressionLevel: 1 })
+    .toFile(path);
+  return path;
+}
 
-  const out = join(dir, "pocket-sheet.jpg");
-  await renderSheet({ formatId: "mini", prints: [{ file: print, orderName: "#7" }], outPath: out });
-
-  const { data, info } = await sharp(out).raw().toBuffer({ resolveWithObject: true });
-  const at = (x: number, y: number) => {
-    const i = (y * info.width + x) * info.channels;
-    return { r: data[i], g: data[i + 1], b: data[i + 2] };
+async function reader(jpeg: Buffer) {
+  const meta = await sharp(jpeg).metadata();
+  const { data, info } = await sharp(jpeg).raw().toBuffer({ resolveWithObject: true });
+  return {
+    meta,
+    at: (x: number, y: number) => {
+      const i = (y * info.width + x) * info.channels;
+      return { r: data[i], g: data[i + 1], b: data[i + 2] };
+    },
   };
-  const cell = g.cells[0];
-  assert.equal(cell.width, 1050);
-  assert.equal(cell.height, 750);
+}
 
-  // Turned a quarter turn clockwise, the print's left (red) edge is along the top.
-  const top = at(cell.x + 500, cell.y + 10);
-  const bottom = at(cell.x + 500, cell.y + cell.height - 10);
-  assert.ok(top.r > 150 && top.b < 80, "the red edge should be on top");
-  assert.ok(bottom.b > 150 && bottom.r < 80, "the blue body should fill the rest");
+type Colour = { r: number; g: number; b: number };
+const isRed = (c: Colour) => c.r > 150 && c.b < 90;
+const isBlue = (c: Colour) => c.b > 150 && c.r < 90;
+const isWhite = (c: Colour) => c.r > 250 && c.g > 250 && c.b > 250;
+const isMark = (c: Colour) => c.r < 180 && Math.abs(c.r - c.b) < 30;
+
+test("an A4 is drawn whole, turned, with its white border and marks outside it", async () => {
+  const file = await flag("a4.png", 2480, 3508);
+  const [sheet] = planSheets([{ piece: "A4" as const, label: "#1012" }]);
+  const { meta, at } = await reader(await drawSheet(sheet, () => file));
+  assert.deepEqual([meta.width, meta.height, meta.density], [3750, 5550, 300]);
+
+  const { cell, art } = sheetPieces(sheet)[0];
+  assert.deepEqual([art.width, art.height], [3508, 2480]);
+  // Turned clockwise, the art's left (red) edge is along the top; all four
+  // corners of the art are there, right up to the border.
+  assert.ok(isRed(at(art.x + 4, art.y + 4)) && isRed(at(art.x + art.width - 5, art.y + 4)));
+  assert.ok(isBlue(at(art.x + 4, art.y + art.height - 5)));
+  assert.ok(isBlue(at(art.x + art.width - 5, art.y + art.height - 5)));
+
+  // White all round it, then the marks, in line with the cut.
+  const middle = art.y + art.height / 2;
+  for (let x = cell.x; x < art.x - 8; x += 1) assert.ok(isWhite(at(x, middle)), "border not white");
+  assert.ok(isMark(at(cell.x - 20, cell.y - 1)), "no mark beside the top cut");
+  assert.ok(isMark(at(cell.x - 1, cell.y - 20)), "no mark above the left cut");
+  // Corner ticks only: nothing along the edge to be left on the poster.
+  assert.ok(isWhite(at(cell.x - 1, Math.round(middle))), "a line runs along the border");
+});
+
+test("a landscape A4 needs no turn, a landscape A5 does", async () => {
+  const a4 = await flag("a4-wide.png", 3508, 2480);
+  const a5 = await flag("a5-wide.png", 2480, 1748);
+  const sheets = planSheets([
+    { piece: "A4" as const, label: "#1", file: a4 },
+    { piece: "A5" as const, label: "#2", file: a5 },
+  ]);
+  assert.equal(sheets.length, 1);
+  const { at } = await reader(await drawSheet(sheets[0], (print) => print.file));
+  const [first, second] = sheetPieces(sheets[0]);
+
+  assert.ok(isRed(at(first.art.x + 10, first.art.y + first.art.height - 10)), "A4 should lie as it is");
+  assert.ok(isBlue(at(first.art.x + first.art.width - 10, first.art.y + 10)));
+  assert.ok(isRed(at(second.art.x + second.art.width - 10, second.art.y + 10)), "A5 should be turned");
+  assert.ok(isBlue(at(second.art.x + 10, second.art.y + second.art.height - 10)));
+});
+
+test("a 13 × 19 fills its file at its own pixels and true density", async () => {
+  const file = await flag("super.png", 3125, 4625);
+  const [sheet] = planSheets([{ piece: "13x19" as const, label: "#1012" }]);
+  const { meta, at } = await reader(await drawSheet(sheet, () => file));
+  assert.deepEqual([meta.width, meta.height, meta.density], [3125, 4625, 250]);
+  assert.ok(isRed(at(2, 2)) && isBlue(at(3122, 2)) && isBlue(at(3122, 4622)));
+});
+
+test("pocket prints are turned, in their own cells, with the number beside them", async () => {
+  const file = await flag("pocket.png", 750, 1050);
+  const [sheet] = planSheets([
+    { piece: "mini" as const, label: "#7" },
+    { piece: "mini" as const, label: "#7" },
+  ]);
+  const { meta, at } = await reader(await drawSheet(sheet, () => file));
+  assert.deepEqual([meta.width, meta.height], [3450, 5250]);
+
+  for (const { cell } of sheetPieces(sheet)) {
+    assert.deepEqual([cell.width, cell.height], [1050, 750]);
+    assert.ok(isRed(at(cell.x + 500, cell.y + 10)));
+    assert.ok(isBlue(at(cell.x + 500, cell.y + cell.height - 10)));
+    const label = labelRect("12x18", cell, "#7");
+    let dark = 0;
+    for (let y = label.y; y < label.y + label.height; y += 1) {
+      for (let x = label.x; x < label.x + label.width; x += 1) if (at(x, y).r < 90) dark += 1;
+    }
+    assert.ok(dark > 100, "no order number");
+  }
+  // The unused third place in the row is blank.
+  const { cell } = sheetPieces(sheet)[1];
+  assert.ok(isWhite(at(cell.x + cell.width + sheet.rows[0].gapX + 300, cell.y + 300)));
+});
+
+test("a poster in a wider colour space is converted, not pasted in raw", async () => {
+  const file = join(dir, "p3.png");
+  await sharp({ create: { width: 1748, height: 2480, channels: 3, background: { r: 200, g: 60, b: 40 } } })
+    .withIccProfile("p3")
+    .png()
+    .toFile(file);
+  const raw = (await sharp(file, { ignoreIcc: true }).raw().toBuffer()).subarray(0, 3);
+  const [sheet] = planSheets([{ piece: "A5" as const, label: "#1" }]);
+  const { at } = await reader(await drawSheet(sheet, () => file));
+  const { art } = sheetPieces(sheet)[0];
+  const shown = at(art.x + 500, art.y + 500);
+
+  // The file's own numbers differ from sRGB's; the sheet has the sRGB ones.
+  assert.ok(Math.abs(raw[0] - 200) > 5, "the test file should carry different numbers");
+  assert.ok(Math.abs(shown.r - 200) <= 4 && Math.abs(shown.g - 60) <= 4 && Math.abs(shown.b - 40) <= 4, JSON.stringify(shown));
 });

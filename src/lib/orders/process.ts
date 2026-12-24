@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { driveConnected } from "@/lib/drive/auth";
 import {
+  downloadFile,
   ensureFolder,
   ensureShortcut,
   findFile,
@@ -12,13 +13,22 @@ import {
 } from "@/lib/drive/files";
 import { driveFolderUrl, safeFolderName } from "@/lib/drive/naming";
 import { downloadArtwork } from "@/lib/orders/download";
-import { numericId, orderItems, printFileNames } from "@/lib/orders/extract";
+import { numericId, orderItems, panelOf, printFilesFor } from "@/lib/orders/extract";
+import {
+  listPrintJobs,
+  readPrintJob,
+  updatePrintJob,
+  withPrintJobs,
+  writePrintJob,
+  type PrintJob,
+} from "@/lib/orders/job-store";
 import { finishOrder, ordersRoot, save } from "@/lib/orders/lifecycle";
 import { PHOTO_FORMATS, photoFormatFor } from "@/lib/orders/photo-formats";
+import { posterPieceId } from "@/lib/orders/pieces";
 import { poolAbsolutePath, poolRelativePath } from "@/lib/orders/pool-store";
+import { poolPoster, writeThumb } from "@/lib/orders/print-files";
 import { renderOrderPhoto, renderPhotoPrint } from "@/lib/orders/render";
-import { makeSheets, sheetJobState } from "@/lib/orders/sheets";
-import type { PhotoFormatId } from "@/lib/orders/photo-formats";
+import { makeJobSheets } from "@/lib/orders/sheets";
 import { fetchRecentOrders } from "@/lib/orders/shopify";
 import { fileOrderUploads } from "@/lib/orders/shopify-files";
 import {
@@ -33,25 +43,38 @@ import {
   type ItemStatus,
   type OrderItem,
   type OrderStatus,
+  type PoolPrint,
   type StudioOrder,
 } from "@/lib/orders/types";
+import { ensureDir } from "@/lib/pipeline/paths";
 import { stat } from "node:fs/promises";
 
 /**
- * Checking for orders, and preparing them.
+ * Checking for orders, and preparing them in jobs.
  *
  * Nothing here runs by itself. `checkNewOrders` ("Check new orders") reads
- * Shopify and records the orders it has not seen. `startOrders` ("Start
- * preparing") hands them to a single worker that prepares them one at a time
- * (the upscaler uses the one GPU, so more at once would only queue), and
- * `cancelOrders` ("Cancel") takes them back.
+ * Shopify and records the orders it has not seen. `createPrintJob` ("Start job")
+ * puts chosen orders in a job and hands it to a single worker, which prepares
+ * one job, and one order, at a time (the upscaler uses the one GPU, so more at
+ * once would only queue). `requestSheets` ("Make sheets") puts a prepared job's
+ * prints on sheets.
  */
 
+/**
+ * What the worker's queue holds:
+ *   job:7       prepare the orders of job 7
+ *   sheets:7    make the sheets of job 7
+ *   <digits>    one order with no job (catching an old order up)
+ */
 type Queue = {
   waiting: string[];
   running: string | null;
   draining: boolean;
-  /** The running order, once someone has asked for it to stop. */
+  /** The order being prepared right now. */
+  runningOrder?: string | null;
+  /** What the sheet maker is doing. */
+  activity?: string;
+  /** Set once someone has asked for the running job to stop. */
   cancelling?: string | null;
 };
 
@@ -63,32 +86,57 @@ function queue(): Queue {
   return holder.__litwallsOrderQueue;
 }
 
-export function queueStatus() {
-  const state = queue();
-  return { running: state.running, waiting: state.waiting.length };
-}
+const JOB = "job:";
+const SHEETS = "sheets:";
 
-/** Whether this process is working on, or about to work on, the order. */
+/** Whether this process is preparing the order, or about to without a job. */
 export function isActive(orderId: string): boolean {
   const state = queue();
-  return state.running === orderId || state.waiting.includes(orderId);
+  return state.runningOrder === orderId || state.running === orderId || state.waiting.includes(orderId);
 }
 
-/** Whether the order was cancelled and is finishing the step it was on. */
-export function isStopping(orderId: string): boolean {
-  return queue().cancelling === orderId;
+export type JobWork = {
+  /** The worker is on it now. */
+  running: boolean;
+  /** It is in line. */
+  queued: boolean;
+  /** Which half: preparing its orders, or making its sheets. */
+  sheets: boolean;
+  stopping: boolean;
+  activity?: string;
+};
+
+/** What the worker is doing about a job, or null when nothing. */
+export function jobWork(number: number): JobWork | null {
+  const state = queue();
+  const tokens = [`${JOB}${number}`, `${SHEETS}${number}`];
+  const running = state.running !== null && tokens.includes(state.running);
+  const queued = state.waiting.some((token) => tokens.includes(token));
+  if (!running && !queued) return null;
+  return {
+    running,
+    queued,
+    sheets: running ? state.running === tokens[1] : !state.waiting.includes(tokens[0]),
+    stopping: running && state.cancelling === state.running,
+    ...(running && state.activity ? { activity: state.activity } : {}),
+  };
 }
 
 /** Thrown between steps to abandon a cancelled order. Not a failure. */
 class OrderCancelled extends Error {}
 
-function stopIfCancelled(orderId: string): void {
-  if (isStopping(orderId)) throw new OrderCancelled();
+function cancelled(): boolean {
+  const state = queue();
+  return state.running !== null && state.cancelling === state.running;
+}
+
+function stopIfCancelled(): void {
+  if (cancelled()) throw new OrderCancelled();
 }
 
 /** Start the next step of an order, unless it has been cancelled. */
 async function step(order: StudioOrder, activity: string): Promise<void> {
-  stopIfCancelled(order.id);
+  stopIfCancelled();
   await save(order, { activity });
 }
 
@@ -102,24 +150,10 @@ async function park(order: StudioOrder): Promise<void> {
   });
 }
 
-const SHEETS_PREFIX = "sheets:";
-
-/** Queue a sheet-making run for the given print types (all when none). */
-export function enqueueSheets(formats?: PhotoFormatId[]): boolean {
+function enqueue(token: string): void {
   const state = queue();
-  const token = `${SHEETS_PREFIX}${formats?.length ? formats.join(",") : "all"}`;
-  if (state.waiting.includes(token) || state.running === token) return false;
-
+  if (state.waiting.includes(token)) return;
   state.waiting.push(token);
-  sheetJobState().error = undefined;
-  void drain();
-  return true;
-}
-
-export function enqueueOrder(orderId: string): void {
-  const state = queue();
-  if (isActive(orderId)) return;
-  state.waiting.push(orderId);
   void drain();
 }
 
@@ -133,22 +167,83 @@ async function drain(): Promise<void> {
       const next = state.waiting.shift()!;
       state.running = next;
       try {
-        if (next.startsWith(SHEETS_PREFIX)) {
-          const list = next.slice(SHEETS_PREFIX.length);
-          await makeSheets(list === "all" ? undefined : (list.split(",") as PhotoFormatId[]));
-        } else {
-          await processOrder(next);
-        }
+        if (next.startsWith(JOB)) await runJob(Number(next.slice(JOB.length)));
+        else if (next.startsWith(SHEETS)) await runSheets(Number(next.slice(SHEETS.length)));
+        else await runOrder(next);
       } catch (cause) {
         console.error(`[orders] ${next} failed unexpectedly`, cause);
-        await failOrder(next, cause instanceof Error ? cause.message : String(cause));
       } finally {
         state.running = null;
+        state.runningOrder = null;
+        state.activity = undefined;
         state.cancelling = null;
       }
     }
   } finally {
     state.draining = false;
+  }
+}
+
+async function runOrder(orderId: string): Promise<void> {
+  const state = queue();
+  state.runningOrder = orderId;
+  try {
+    await processOrder(orderId);
+  } catch (cause) {
+    console.error(`[orders] ${orderId} failed unexpectedly`, cause);
+    await failOrder(orderId, cause instanceof Error ? cause.message : String(cause));
+  } finally {
+    state.runningOrder = null;
+  }
+}
+
+/** Whether the worker still has something to do for an order. */
+function needsWork(order: StudioOrder): boolean {
+  return order.status === "waiting" || order.status === "processing";
+}
+
+/**
+ * Prepare a job's orders, one after the other.
+ *
+ * The job is read again before each order, so orders added while it runs are
+ * picked up. Each order is tried once: one that has to wait (Drive was
+ * disconnected) is left for Continue.
+ */
+async function runJob(number: number): Promise<void> {
+  const tried = new Set<string>();
+
+  while (!cancelled()) {
+    const job = await readPrintJob(number);
+    if (!job || job.cancelled || job.sheetsAt) return;
+
+    let next: string | null = null;
+    for (const id of job.orderIds) {
+      if (tried.has(id)) continue;
+      const order = await readOrder(id);
+      if (order && needsWork(order)) {
+        next = id;
+        break;
+      }
+    }
+    if (!next) break;
+    tried.add(next);
+    await runOrder(next);
+  }
+
+  // Cancelled, even if only while its very last step was finishing.
+  if (cancelled()) await withPrintJobs(() => dissolve(number));
+}
+
+async function runSheets(number: number): Promise<void> {
+  const state = queue();
+  try {
+    await makeJobSheets(number, (activity) => {
+      state.activity = activity;
+    });
+  } catch (cause) {
+    console.error(`[orders] sheets of job ${number} failed`, cause);
+    const error = cause instanceof Error ? cause.message : String(cause);
+    await updatePrintJob(number, (job) => ({ ...job, error: `The sheets could not be made: ${error}` }));
   }
 }
 
@@ -165,18 +260,21 @@ export type CheckSummary = {
   found: number;
   /** Of those, how many Studio had not seen before. */
   added: number;
-  /** Orders waiting to be started. */
+  /** Orders that can go in a job. */
   ready: number;
 };
 
 /**
  * Look for orders Studio has not prepared yet. Starts nothing.
  *
- * Only reads Shopify. Orders already known are left exactly as they are —
- * finished ones are never touched again, and failed ones wait for a Retry.
+ * Only reads Shopify. Orders already known are left as they are, except that a
+ * line which failed is read again when its order is not in a job: that is how a
+ * link or a size fixed in Shopify gets through.
  */
 export async function checkNewOrders(): Promise<CheckSummary> {
   const orders = await fetchRecentOrders();
+
+  const taken = ordersInJobs(await listPrintJobs());
 
   let found = 0;
   let added = 0;
@@ -189,7 +287,7 @@ export async function checkNewOrders(): Promise<CheckSummary> {
     const known = await readOrder(id);
     if (known) {
       found += 1;
-      await upgradeLegacy(known);
+      if (!taken.has(id) && !isActive(id)) await refreshOrder(known, items);
       continue;
     }
     // Shipped already (orders from before Studio filed every poster): there
@@ -212,61 +310,275 @@ export async function checkNewOrders(): Promise<CheckSummary> {
   }
 
   const ready = (await listOrders()).filter(
-    (order) => order.status === "waiting" && !isActive(order.id),
+    (order) => order.status !== "done" && !taken.has(order.id) && !isActive(order.id),
   ).length;
 
   return { found, added, ready };
 }
 
-/* --------------------------------------------------------- start and cancel */
+/** The lines of a known order that failed, as Shopify has them now. */
+async function refreshOrder(order: StudioOrder, fresh: OrderItem[]): Promise<void> {
+  if (order.status === "done") return;
+  await upgradeLegacy(order);
 
-/** Queue every waiting order, or just the one named. */
-export async function startOrders(
-  orderId?: string,
-): Promise<{ queued: number; driveConnected: boolean }> {
-  if (!(await driveConnected())) return { queued: 0, driveConnected: false };
+  let changed = false;
+  order.items = order.items.map((item) => {
+    const now = fresh.find((other) => other.lineId === item.lineId);
+    if (item.status !== "failed" || !now) return item;
+    changed = true;
+    return now;
+  });
+  if (changed) await writeOrder({ ...order, status: initialStatus(order.items), error: undefined });
+}
 
-  let queued = 0;
-  for (const order of await listOrders()) {
-    if (orderId && order.id !== orderId) continue;
-    if (order.status !== "waiting" || isActive(order.id)) continue;
-    enqueueOrder(order.id);
-    queued += 1;
+/* -------------------------------------------------------------------- jobs */
+
+/** Every order that belongs to a job, finished jobs included. */
+export function ordersInJobs(jobs: PrintJob[]): Set<string> {
+  return new Set(jobs.filter((job) => !job.cancelled).flatMap((job) => job.orderIds));
+}
+
+export type JobResult = { ok: true; number: number } | { ok: false; error: string };
+
+const refuse = (error: string): JobResult => ({ ok: false, error });
+const NO_DRIVE = "Google Drive is not connected. Connect it in Settings, then try again.";
+const NO_JOB = "That job no longer exists.";
+
+/** Whether a failed line is worth another try as it is. */
+function retryable(item: OrderItem): boolean {
+  return (
+    item.photos.length > 0 ||
+    (item.kind === "catalogue" && Boolean(item.printFolderId) && Boolean(item.sizeId))
+  );
+}
+
+/** An order is leaving its job, so an item that job was to print without is failed again. */
+async function release(order: StudioOrder): Promise<void> {
+  if (order.status === "done") return;
+  await makeReady({
+    ...order,
+    items: order.items.map((item) =>
+      item.leftOut === undefined
+        ? item
+        : { ...item, status: "failed", error: item.leftOut, leftOut: undefined },
+    ),
+  });
+}
+
+/** Put an order back in line: its failed lines are tried again, finished ones are kept. */
+async function makeReady(order: StudioOrder): Promise<void> {
+  if (order.status === "done") return;
+  await writeOrder({
+    ...order,
+    status: "waiting",
+    activity: undefined,
+    startedAt: undefined,
+    error: undefined,
+    items: order.items.map((item) =>
+      item.status === "failed" && retryable(item)
+        ? { ...item, status: "waiting", error: undefined }
+        : item,
+    ),
+  });
+}
+
+/** The named orders, if every one of them can go in a job. */
+async function freeOrders(orderIds: string[]): Promise<StudioOrder[] | string> {
+  const ids = [...new Set(orderIds)];
+  if (ids.length === 0) return "Choose at least one order.";
+  const taken = ordersInJobs(await listPrintJobs());
+
+  const orders: StudioOrder[] = [];
+  for (const id of ids) {
+    const order = await readOrder(id);
+    if (!order) return "One of those orders no longer exists. Refresh the page.";
+    if (taken.has(id)) return `${order.name} is already in a job.`;
+    if (order.status === "done") return `${order.name} is already done.`;
+    if (isActive(id)) return `${order.name} is being prepared right now.`;
+    orders.push(order);
   }
+  return orders;
+}
 
-  return { queued, driveConnected: true };
+/** "Start job": these orders become one job, and it goes in line. */
+export async function createPrintJob(orderIds: string[]): Promise<JobResult> {
+  if (!(await driveConnected())) return refuse(NO_DRIVE);
+
+  return withPrintJobs(async () => {
+    const orders = await freeOrders(orderIds);
+    if (typeof orders === "string") return refuse(orders);
+
+    const number = ((await listPrintJobs())[0]?.number ?? 0) + 1;
+    for (const order of orders) await makeReady(order);
+    await writePrintJob({
+      number,
+      createdAt: new Date().toISOString(),
+      orderIds: orders.map((order) => order.id),
+    });
+    enqueue(`${JOB}${number}`);
+    return { ok: true, number };
+  });
+}
+
+/** Add orders to a job whose sheets are not made yet. */
+export async function addToPrintJob(number: number, orderIds: string[]): Promise<JobResult> {
+  if (!(await driveConnected())) return refuse(NO_DRIVE);
+
+  return withPrintJobs(async () => {
+    const job = await readPrintJob(number);
+    if (!job || job.cancelled) return refuse(NO_JOB);
+    if (job.sheetsAt || jobWork(number)?.sheets) {
+      return refuse("That job's sheets are already made. Start a new job for these orders.");
+    }
+    const orders = await freeOrders(orderIds);
+    if (typeof orders === "string") return refuse(orders);
+
+    for (const order of orders) await makeReady(order);
+    await writePrintJob({
+      ...job,
+      error: undefined,
+      orderIds: [...job.orderIds, ...orders.map((order) => order.id)],
+    });
+    // Queued even when the job is running, in case it is just finishing.
+    enqueue(`${JOB}${number}`);
+    return { ok: true, number };
+  });
+}
+
+/** Take an order out of a job. It goes back to New orders, keeping what was made. */
+export async function removeFromPrintJob(number: number, orderId: string): Promise<JobResult> {
+  return withPrintJobs(async () => {
+    const job = await readPrintJob(number);
+    if (!job || job.cancelled) return refuse(NO_JOB);
+    if (!job.orderIds.includes(orderId)) return refuse("That order is not in this job.");
+    if (job.sheetsAt) return refuse("This job's sheets are already made.");
+    if (jobWork(number)) return refuse("Wait for the job to stop, or cancel it, first.");
+
+    const orderIds = job.orderIds.filter((id) => id !== orderId);
+    await writePrintJob({
+      ...job,
+      orderIds,
+      error: undefined,
+      ...(orderIds.length === 0 ? { cancelled: true } : {}),
+    });
+    const order = await readOrder(orderId);
+    if (order) await release(order);
+    return { ok: true, number };
+  });
+}
+
+/** Close a job and send its orders back. Call with the jobs locked. */
+async function dissolve(number: number): Promise<void> {
+  const job = await readPrintJob(number);
+  if (!job || job.cancelled || job.sheetsAt) return;
+  await writePrintJob({ ...job, cancelled: true });
+  for (const id of job.orderIds) {
+    const order = await readOrder(id);
+    if (order) await release(order);
+  }
 }
 
 /**
- * Cancel every queued and running order, or just the one named.
- *
- * A queued order simply leaves the queue. The running one stops before its next
- * step (an upscale or an upload cannot be cut off half way) and goes back to
- * waiting, keeping the items it had finished. Sheet runs are left alone.
+ * Cancel a job: its orders go back to New orders, keeping any prints already
+ * made. A running job stops before its next step, since an upscale or an upload
+ * cannot be cut off half way.
  */
-export async function cancelOrders(orderId?: string): Promise<{ cancelled: number }> {
-  const state = queue();
-  const wanted = (id: string) => !id.startsWith(SHEETS_PREFIX) && (!orderId || id === orderId);
+export async function cancelPrintJob(number: number): Promise<JobResult> {
+  return withPrintJobs(async () => {
+    const job = await readPrintJob(number);
+    if (!job || job.cancelled) return refuse(NO_JOB);
+    if (job.sheetsAt) return refuse("This job's sheets are already made.");
 
-  const dropped = state.waiting.filter(wanted);
-  state.waiting = state.waiting.filter((id) => !wanted(id));
+    const state = queue();
+    const work = jobWork(number);
+    if (work?.running && work.sheets) return refuse("Its sheets are being made. Wait for them to finish.");
 
-  let cancelled = dropped.length;
-  if (state.running && wanted(state.running) && state.cancelling !== state.running) {
-    state.cancelling = state.running;
-    cancelled += 1;
-  }
+    const tokens = [`${JOB}${number}`, `${SHEETS}${number}`];
+    state.waiting = state.waiting.filter((token) => !tokens.includes(token));
+    if (work?.running) state.cancelling = state.running;
+    else await dissolve(number);
+    return { ok: true, number };
+  });
+}
 
-  // Queued orders are normally "waiting" already. One queued by the catch-up can
-  // still say "done" with a new line to prepare, and would have no Start button.
-  for (const id of dropped) {
-    const order = await readOrder(id);
-    if (order && order.status !== "waiting" && order.items.some((item) => item.status === "waiting")) {
-      await park(order);
+/**
+ * Retry, or Continue after Studio was closed: whatever the job was stuck on is
+ * tried again. Once its sheets exist only the marking in Shopify is left to do.
+ */
+export async function resumePrintJob(number: number): Promise<JobResult> {
+  if (!(await driveConnected())) return refuse(NO_DRIVE);
+
+  return withPrintJobs(async () => {
+    const job = await readPrintJob(number);
+    if (!job || job.cancelled) return refuse(NO_JOB);
+    if (jobWork(number)) return refuse("This job is already running.");
+
+    if (job.sheetsAt) {
+      enqueue(`${SHEETS}${number}`);
+      return { ok: true, number };
     }
-  }
+    for (const id of job.orderIds) {
+      const order = await readOrder(id);
+      if (order && (order.status === "failed" || needsWork(order))) await makeReady(order);
+    }
+    await writePrintJob({ ...job, error: undefined });
+    enqueue(`${JOB}${number}`);
+    return { ok: true, number };
+  });
+}
 
-  return { cancelled };
+/**
+ * Print an order without one of its failed lines, e.g. a custom poster whose
+ * customer never sent a photo. The line counts as done and says so.
+ */
+export async function skipItem(number: number, orderId: string, lineId: string): Promise<JobResult> {
+  if (!(await driveConnected())) return refuse(NO_DRIVE);
+
+  return withPrintJobs(async () => {
+    const job = await readPrintJob(number);
+    if (!job || job.cancelled || !job.orderIds.includes(orderId)) return refuse(NO_JOB);
+    if (job.sheetsAt) return refuse("This job's sheets are already made.");
+    if (jobWork(number)) return refuse("Wait for the job to stop first.");
+
+    const order = await readOrder(orderId);
+    const item = order?.items.find((entry) => entry.lineId === lineId);
+    if (!order || item?.status !== "failed") return refuse("That item does not need leaving out.");
+
+    // Otherwise the order would be marked ready in Shopify with nothing printed.
+    const others = order.items.filter((entry) => entry !== item && entry.leftOut === undefined);
+    if (!others.some((entry) => entry.prints?.length || entry.status === "failed")) {
+      return refuse(`There is nothing else to print in ${order.name}. Take it out of the job instead.`);
+    }
+
+    item.status = "done";
+    item.leftOut = item.error ?? "";
+    item.error = undefined;
+    // Back through the worker, which works out where that leaves the order.
+    const failed = order.items.some((entry) => entry.status === "failed");
+    await writeOrder({ ...order, status: failed ? "failed" : "waiting" });
+    if (!failed) enqueue(`${JOB}${number}`);
+    return { ok: true, number };
+  });
+}
+
+/** "Make sheets": only for a job whose every order is prepared. */
+export async function requestSheets(number: number): Promise<JobResult> {
+  return withPrintJobs(async () => {
+    const job = await readPrintJob(number);
+    if (!job || job.cancelled) return refuse(NO_JOB);
+    if (job.sheetsAt) return refuse("This job's sheets are already made.");
+    if (jobWork(number)) return refuse("Wait for the job to finish preparing first.");
+
+    for (const id of job.orderIds) {
+      const order = await readOrder(id);
+      if (order && order.status !== "partial" && order.status !== "done") {
+        return refuse(`${order.name} is not ready. Retry it or take it out of the job first.`);
+      }
+    }
+    await writePrintJob({ ...job, error: undefined });
+    enqueue(`${SHEETS}${number}`);
+    return { ok: true, number };
+  });
 }
 
 /**
@@ -277,11 +589,13 @@ export async function cancelOrders(orderId?: string): Promise<{ cancelled: numbe
  * queued, which prepares the new lines, sorts its uploads in Shopify Files and
  * marks it again. A done order Studio has no record of (prepared on another
  * machine) is recorded with its custom lines as already done, so only the new
- * work happens. New orders are left for "Check new orders".
+ * work happens. New orders are left for "Check new orders", and orders in a job
+ * are left to their job.
  */
 export async function catchUpOrders(): Promise<{ updated: string[]; driveConnected: boolean }> {
   const updated: string[] = [];
   const connected = await driveConnected();
+  const taken = ordersInJobs(await listPrintJobs());
 
   for (const shopify of await fetchRecentOrders(45, { includeDone: true })) {
     const items = orderItems(shopify);
@@ -290,7 +604,8 @@ export async function catchUpOrders(): Promise<{ updated: string[]; driveConnect
     const id = numericId(shopify.id);
     const known = await readOrder(id);
     const done = shopify.tags.includes(DONE_TAG);
-    if (!known && !done) continue; // a new order: "Check new orders" takes it
+    if (!done && !known?.markedInShopify) continue; // still to be printed: that is a job's work
+    if (taken.has(id)) continue;
     if (isActive(id)) continue; // being prepared now; its uploads are sorted at the end
 
     if (known) {
@@ -322,7 +637,7 @@ export async function catchUpOrders(): Promise<{ updated: string[]; driveConnect
     }
 
     updated.push(shopify.name);
-    if (connected) enqueueOrder(id);
+    if (connected) enqueue(id);
   }
 
   return { updated, driveConnected: connected };
@@ -362,28 +677,6 @@ export function initialStatus(items: OrderItem[]): OrderStatus {
   // Nothing to print at all (a free gift with no photos): the worker still has
   // to file the order and tag it.
   return "waiting";
-}
-
-/** Put the failed items of an order back in line and queue it again. */
-export async function retryOrder(orderId: string): Promise<boolean> {
-  const order = await readOrder(orderId);
-  if (!order || isActive(orderId)) return false;
-
-  await writeOrder({
-    ...order,
-    status: "waiting",
-    error: undefined,
-    items: order.items.map((item) =>
-      item.status === "failed" &&
-      (item.photos.length > 0 || (item.kind === "catalogue" && item.printFolderId && item.sizeId))
-        ? { ...item, status: "waiting", error: undefined }
-        : item,
-    ),
-  });
-
-  if (!(await driveConnected())) return false;
-  enqueueOrder(orderId);
-  return true;
 }
 
 /* ---------------------------------------------------------------- process */
@@ -446,7 +739,7 @@ export async function processOrder(orderId: string): Promise<void> {
 
     await save(order);
     try {
-      stopIfCancelled(order.id);
+      stopIfCancelled();
       item.status = await prepareItem(order, item, position, folderName);
       item.error = undefined;
     } catch (cause) {
@@ -493,11 +786,16 @@ async function fileUploads(order: StudioOrder): Promise<void> {
 
 /**
  * A catalogue poster: shortcuts in the order's folder to the print files
- * already in the poster's own Drive folder, at the size bought.
+ * already in the poster's own Drive folder, at the size bought, and a copy of
+ * each in the print pool for its sheet.
+ *
+ * An order Shopify already has as ready was printed before Studio made sheets
+ * for posters. It only gets the shortcuts.
  */
 async function prepareCatalogue(
   order: StudioOrder,
   item: OrderItem,
+  position: number,
   folderName: string,
 ): Promise<ItemStatus> {
   if (!item.sizeId) {
@@ -510,7 +808,12 @@ async function prepareCatalogue(
   if (!listed.ok) throw new Error(listed.error);
 
   const byName = new Map(listed.value.map((file) => [file.name, file.id]));
-  const names = printFileNames([...byName.keys()], item.sizeId);
+  const names = printFilesFor([...byName.keys()], item.sizeId, item.split);
+  if (!names) {
+    throw new Error(
+      `The poster's Drive folder has both a whole ${item.sizeLabel} print and split panels, and Studio can't tell which was bought. Take the order out of the job, press Check new orders, then try again.`,
+    );
+  }
   if (names.length === 0) {
     throw new Error(`The poster's Drive folder has no ${item.sizeLabel} print file (${item.sizeId}.png).`);
   }
@@ -526,7 +829,41 @@ async function prepareCatalogue(
 
   item.warnings = [];
   item.files = names;
-  return "done";
+  if (order.markedInShopify) return "done";
+
+  const work = join(orderDir(order.id), "work", String(position + 1));
+  await ensureDir(work);
+  const prints: PoolPrint[] = [];
+  for (const [slot, name] of names.entries()) {
+    await step(
+      order,
+      `${item.title}: fetching the ${item.sizeLabel} print${names.length > 1 ? ` (${slot + 1} of ${names.length})` : ""}`,
+    );
+    const local = join(work, `${slot + 1}.png`);
+    const got = await downloadFile(byName.get(name)!, local);
+    if (!got.ok) throw new Error(got.error);
+    prints.push(await addPoster(order, item, position, local, panelOf(name)));
+  }
+
+  item.prints = prints;
+  return "pooled";
+}
+
+/** Put one poster file, or one panel of a split, in the print pool. */
+async function addPoster(
+  order: StudioOrder,
+  item: OrderItem,
+  position: number,
+  path: string,
+  panel: number | null,
+): Promise<PoolPrint> {
+  const piece = posterPieceId(item.sizeId!, panel !== null);
+  const relative = poolRelativePath(piece, order.id, position, panel ?? 0);
+  const { warnings } = await poolPoster(path, relative, piece);
+  for (const warning of warnings) {
+    if (!item.warnings.includes(warning)) item.warnings.push(warning);
+  }
+  return { index: panel ?? 0, piece, file: relative, copies: item.quantity, sheeted: 0 };
 }
 
 async function prepareItem(
@@ -536,11 +873,11 @@ async function prepareItem(
   folderName: string,
 ): Promise<ItemStatus> {
   if (item.kind === "photo-set") return preparePhotoSet(order, item, position, folderName);
-  if (item.kind === "catalogue") return prepareCatalogue(order, item, folderName);
+  if (item.kind === "catalogue") return prepareCatalogue(order, item, position, folderName);
 
   if (!item.sizeId) {
     throw new Error(
-      `Could not tell which size was bought ("${item.sizeLabel || "none"}"). Expected A5, A4 or A3.`,
+      `Could not tell which size was bought ("${item.sizeLabel || "none"}"). Expected A5, A4, A3 or 13 × 19.`,
     );
   }
   if (item.photos.length === 0) throw new Error("This line has no artwork attached.");
@@ -600,15 +937,20 @@ async function prepareItem(
   }
 
   item.files = names;
-  return "done";
+  await step(order, `${item.title}: getting it ready for a sheet`);
+  item.prints = [];
+  for (const file of rendered.files) {
+    item.prints.push(await addPoster(order, item, position, file.path, panelOf(file.name)));
+  }
+  return "pooled";
 }
 
 /**
  * A retro or mini set: one bordered print per photo, at true size.
  *
  * The prints are not final files. They go to the order's Drive folder (handy
- * for a reprint) and into the print pool, where the sheet maker puts them on
- * sheets with other orders' prints. The item is `pooled` until that happens.
+ * for a reprint) and into the print pool, where they wait for their job's
+ * sheets. The item is `pooled` until those are made.
  */
 async function preparePhotoSet(
   order: StudioOrder,
@@ -659,6 +1001,7 @@ async function preparePhotoSet(
         label: `${order.name} ${item.title} ${number}`,
       });
       item.warnings.push(...rendered.warnings.map((warning) => `Photo ${slot + 1}: ${warning}`));
+      await writeThumb(relative);
 
       const uploads = [
         { path: original.path, name: `original-${number}.${original.ext}`, mime: MIME[original.ext] },
@@ -681,7 +1024,7 @@ async function preparePhotoSet(
         names.push(upload.name);
       }
 
-      prints.push({ index: photo.index, file: relative, copies: item.quantity, sheeted: 0 });
+      prints.push({ index: photo.index, piece: item.format, file: relative, copies: item.quantity, sheeted: 0 });
     } catch (cause) {
       if (cause instanceof OrderCancelled) throw cause;
       throw new Error(

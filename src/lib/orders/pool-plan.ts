@@ -1,94 +1,64 @@
-import {
-  PHOTO_FORMAT_IDS,
-  PHOTO_FORMATS,
-  type PhotoFormatId,
-} from "@/lib/orders/photo-formats";
-import { sheetGrid, type PoolCell } from "@/lib/orders/sheet-layout";
-import type { StudioOrder } from "@/lib/orders/types";
+import { PIECES, type PieceId } from "@/lib/orders/pieces";
+import type { OrderItem, PoolPrint, StudioOrder } from "@/lib/orders/types";
+import { PANEL_COUNT } from "@/lib/print/split";
 
 /**
- * What is waiting for a sheet. Pure: it reads orders, nothing else.
+ * The prints waiting for a sheet. Pure: it reads orders, nothing else.
  *
  * A print is waiting while its item is `pooled` and some of its copies are not
- * yet on an uploaded sheet. Each waiting copy is one cell on a future sheet.
+ * on a sheet yet. Each waiting copy is one entry.
  */
 
-/** Where a waiting print is: enough to find it again and mark it sheeted. */
-export type PoolRef = { orderId: string; itemIndex: number; printIndex: number };
-
-export type PoolEntry = { cell: PoolCell; ref: PoolRef; file: string };
-
-export function printKey(ref: PoolRef): string {
-  return `${ref.orderId}:${ref.itemIndex}:${ref.printIndex}`;
-}
-
-/** Every waiting copy, by print type, oldest orders first. */
-export function collectPool(orders: StudioOrder[]): Map<PhotoFormatId, PoolEntry[]> {
-  const oldestFirst = [...orders].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  const pool = new Map<PhotoFormatId, PoolEntry[]>();
-
-  oldestFirst.forEach((order, orderRank) => {
-    order.items.forEach((item, itemIndex) => {
-      if (item.status !== "pooled" || !item.format) return;
-
-      for (const [printIndex, print] of (item.prints ?? []).entries()) {
-        const ref: PoolRef = { orderId: order.id, itemIndex, printIndex };
-        for (let copy = print.sheeted; copy < print.copies; copy += 1) {
-          const entries = pool.get(item.format) ?? [];
-          entries.push({
-            cell: {
-              orderId: order.id,
-              orderName: order.name,
-              orderRank,
-              photo: print.index,
-              printKey: printKey(ref),
-            },
-            ref,
-            file: print.file,
-          });
-          pool.set(item.format, entries);
-        }
-      }
-    });
-  });
-
-  return pool;
-}
-
-export type PoolSummary = {
-  formatId: PhotoFormatId;
+export type PrintEntry = {
+  piece: PieceId;
+  orderId: string;
+  /** "#1012". */
+  orderName: string;
+  /** Printed beside the piece: "#1012", or "#1012 2/3" for a split panel. */
   label: string;
-  /** Prints waiting, counting each copy. */
-  prints: number;
-  /** How many different orders they belong to. */
-  orders: number;
-  /** Prints on one sheet. */
-  capacity: number;
-  /** Sheets that would be completely full. */
-  fullSheets: number;
-  /** Prints left over for one more, partly filled, sheet. */
-  leftover: number;
+  /** For the packing list and file names. */
+  title: string;
+  /** For a split panel: which one, from 1. */
+  panel?: number;
+  /** The pooled file, relative to the pool folder. */
+  file: string;
 };
 
-/** The waiting prints per type, for the Sheets panel. Types with nothing waiting are left out. */
-export function summarisePool(orders: StudioOrder[]): PoolSummary[] {
-  const pool = collectPool(orders);
+/** What a pooled print is on a sheet. Null for a record that does not say. */
+export function pieceOf(item: OrderItem, print: PoolPrint): PieceId | null {
+  const piece = print.piece ?? item.format ?? null;
+  return piece && piece in PIECES ? piece : null;
+}
 
-  return PHOTO_FORMAT_IDS.flatMap((formatId) => {
-    const entries = pool.get(formatId);
-    if (!entries || entries.length === 0) return [];
+/** Every waiting copy, oldest order first, an order's prints in line order. */
+export function collectPrints(orders: StudioOrder[]): PrintEntry[] {
+  const entries: PrintEntry[] = [];
 
-    const capacity = sheetGrid(formatId).capacity;
-    return [
-      {
-        formatId,
-        label: PHOTO_FORMATS[formatId].label,
-        prints: entries.length,
-        orders: new Set(entries.map((entry) => entry.cell.orderId)).size,
-        capacity,
-        fullSheets: Math.floor(entries.length / capacity),
-        leftover: entries.length % capacity,
-      },
-    ];
-  });
+  for (const order of [...orders].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+    for (const item of order.items) {
+      if (item.status !== "pooled") continue;
+      const prints = item.prints ?? [];
+      const most = Math.max(0, ...prints.map((print) => print.copies));
+
+      // Copy by copy, so each set (three panels, ten photos) comes out together.
+      for (let copy = 0; copy < most; copy += 1) {
+        for (const print of prints) {
+          const piece = pieceOf(item, print);
+          if (!piece || copy < print.sheeted || copy >= print.copies) continue;
+          const panel = piece.endsWith("-panel") ? print.index + 1 : undefined;
+          entries.push({
+            piece,
+            orderId: order.id,
+            orderName: order.name,
+            label: panel ? `${order.name} ${panel}/${PANEL_COUNT}` : order.name,
+            title: item.title,
+            ...(panel ? { panel } : {}),
+            file: print.file,
+          });
+        }
+      }
+    }
+  }
+
+  return entries;
 }

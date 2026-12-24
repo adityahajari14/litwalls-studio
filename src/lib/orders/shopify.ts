@@ -22,6 +22,7 @@ const LINE_FIELDS = /* GraphQL */ `
   quantity
   product {
     handle
+    tags
     driveFolder: metafield(namespace: "custom", key: "drive_folder") {
       value
     }

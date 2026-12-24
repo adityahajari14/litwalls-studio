@@ -6,15 +6,17 @@ import {
   orderItems,
   isShopifyFileUrl,
   numericId,
+  panelOf,
   photoIndex,
   printFileNames,
+  printFilesFor,
   sizeIdFromLabel,
   type ShopifyLine,
   type ShopifyOrder,
 } from "../src/lib/orders/extract.ts";
 import { itemFolderName } from "../src/lib/orders/process.ts";
 import { initialStatus } from "../src/lib/orders/process.ts";
-import { countGroups, INTERRUPTED, orderGroup, viewOrder } from "../src/lib/orders/view.ts";
+import { INTERRUPTED, jobState, viewOrder } from "../src/lib/orders/view.ts";
 import type { StudioOrder } from "../src/lib/orders/types.ts";
 
 const CDN = "https://cdn.shopify.com/s/files/1/0684/9826/0142/files/photo.jpg";
@@ -273,10 +275,10 @@ test("an order marked processing that nothing is working on is shown as stopped"
   };
 
   const stopped = viewOrder(stored, false);
-  assert.equal(stopped.status, "failed");
+  assert.equal(stopped.status, "waiting");
   assert.equal(stopped.error, INTERRUPTED);
   assert.equal(stopped.activity, undefined);
-  assert.equal(stopped.items[0].status, "failed");
+  assert.equal(stopped.items[0].status, "waiting");
 
   const running = viewOrder(stored, true);
   assert.equal(running.status, "processing");
@@ -299,18 +301,26 @@ test("the screen is never given a customer's file link", () => {
 
 /* ------------------------------------------------------------ status view */
 
-test("orders fall into the four groups the screen filters by", () => {
-  assert.equal(orderGroup("failed"), "attention");
-  assert.equal(orderGroup("waiting"), "working");
-  assert.equal(orderGroup("processing"), "working");
-  assert.equal(orderGroup("partial"), "sheet");
-  assert.equal(orderGroup("done"), "done");
+test("a job's state follows its orders, its sheets and the worker", () => {
+  const idle = null;
+  const work = { running: true, sheets: false, stopping: false };
+  assert.equal(jobState({}, ["waiting"], work), "preparing");
+  assert.equal(jobState({}, ["waiting"], { ...work, running: false }), "queued");
+  assert.equal(jobState({}, ["waiting"], { ...work, stopping: true }), "stopping");
+  assert.equal(jobState({}, ["partial"], { ...work, sheets: true }), "making");
 
-  assert.deepEqual(
-    countGroups([{ status: "failed" }, { status: "done" }, { status: "done" }, { status: "waiting" }, { status: "partial" }]),
-    { attention: 1, working: 1, sheet: 1, done: 2 },
-  );
-  assert.deepEqual(countGroups([]), { attention: 0, working: 0, sheet: 0, done: 0 });
+  assert.equal(jobState({}, ["partial", "partial"], idle), "ready");
+  assert.equal(jobState({}, ["partial", "done"], idle), "ready");
+  assert.equal(jobState({}, ["partial", "failed", "waiting"], idle), "attention");
+  // Studio was closed half way: nobody is working on it, and it says so.
+  assert.equal(jobState({}, ["partial", "waiting"], idle), "stopped");
+  assert.equal(jobState({}, ["processing"], idle), "stopped");
+  assert.equal(jobState({ error: "disk full" }, ["partial"], idle), "attention");
+
+  assert.equal(jobState({ sheetsAt: "x" }, ["done", "done"], idle), "done");
+  // Sheets made, but Shopify could not be told about every order.
+  assert.equal(jobState({ sheetsAt: "x" }, ["done", "partial"], idle), "attention");
+  assert.equal(jobState({ sheetsAt: "x" }, ["failed"], idle), "attention");
 });
 
 test("the screen is given links to the order and its folders, and the sheets it is on", () => {
@@ -348,4 +358,17 @@ test("a catalogue poster's print files are picked by size, whole or in panels", 
   assert.deepEqual(printFileNames(folder, "A3"), ["A3-p1.png", "A3-p2.png", "A3-p3.png", "A3.png"]);
   assert.deepEqual(printFileNames(folder, "13x19"), ["13x19-p1.png", "13x19-p2.png"]);
   assert.deepEqual(printFileNames(folder, "A5"), []);
+});
+
+test("a folder with both a whole poster and panels is only printed when it is known which was bought", () => {
+  const both = ["A3.png", "A3-p1.png", "A3-p2.png", "A3-p3.png"];
+  assert.deepEqual(printFilesFor(both, "A3", false), ["A3.png"]);
+  assert.deepEqual(printFilesFor(both, "A3", true), ["A3-p1.png", "A3-p2.png", "A3-p3.png"]);
+  assert.equal(printFilesFor(both, "A3"), null);
+  // Only one kind there: no need to know.
+  assert.deepEqual(printFilesFor(["A3.png"], "A3"), ["A3.png"]);
+  assert.deepEqual(printFilesFor(both.slice(1), "A3"), both.slice(1));
+  assert.deepEqual(printFilesFor([], "A3"), []);
+  assert.equal(panelOf("A3-p2.png"), 1);
+  assert.equal(panelOf("A3.png"), null);
 });

@@ -35,9 +35,8 @@ export async function save(
 /**
  * Work out the order's state from its items, and mark it in Shopify once it is whole.
  *
- * "Whole" means every print is final: a photo set's prints only count once they
- * are on an uploaded sheet, so an order with prints still in the pool stays
- * `partial` and is not tagged.
+ * "Whole" means every print is on a sheet: an order with prints still in the
+ * pool stays `partial` and is not tagged.
  */
 export async function finishOrder(order: StudioOrder): Promise<void> {
   const failed = order.items.some((item) => item.status === "failed");
@@ -47,8 +46,7 @@ export async function finishOrder(order: StudioOrder): Promise<void> {
     await save(order, { status: "failed", activity: undefined, startedAt: undefined });
     return;
   }
-  // Lines not prepared yet: a cancelled order whose photo prints have since gone
-  // on a sheet. It must not be called ready.
+  // Lines not prepared yet. It must not be called ready.
   if (order.items.some((item) => item.status === "waiting")) {
     await save(order, { status: "waiting", activity: undefined, startedAt: undefined });
     return;
@@ -74,7 +72,7 @@ export async function finishOrder(order: StudioOrder): Promise<void> {
       markedInShopify: false,
       activity: undefined,
       startedAt: undefined,
-      error: `The print files are on Drive, but Shopify could not be updated: ${
+      error: `The print files are ready, but Shopify could not be updated: ${
         cause instanceof Error ? cause.message : String(cause)
       }. Retry to try again.`,
     });

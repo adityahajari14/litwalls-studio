@@ -1,6 +1,7 @@
 import { photoFormatFor, setSize } from "@/lib/orders/photo-formats";
 import { ORDER_PRODUCTS, type OrderItem, type OrderPhoto } from "@/lib/orders/types";
 import { SIZES } from "@/lib/print/sizes";
+import { SPLIT_TAG } from "@/lib/print/tags";
 import type { SizeId } from "@/lib/print/types";
 
 /**
@@ -20,6 +21,7 @@ export type ShopifyLine = {
     handle: string;
     /** The product's custom.drive_folder metafield: where its print files are. */
     driveFolder?: { value: string } | null;
+    tags?: string[];
   } | null;
   variant: { selectedOptions: { name: string; value: string }[] } | null;
   customAttributes: { key: string; value: string | null }[];
@@ -120,6 +122,7 @@ function catalogueItem(line: ShopifyLine): OrderItem {
     warnings: [],
     files: [],
     ...(folderId ? { printFolderId: folderId } : {}),
+    ...(line.product?.tags ? { split: line.product.tags.includes(SPLIT_TAG) } : {}),
   };
 }
 
@@ -225,6 +228,25 @@ export function orderItems(order: ShopifyOrder): OrderItem[] {
 export function printFileNames(names: string[], sizeId: SizeId): string[] {
   const pattern = new RegExp(`^${sizeId}(-p\\d+)?\\.png$`, "i");
   return names.filter((name) => pattern.test(name)).sort();
+}
+
+/**
+ * Which of a size's files to print. A folder normally holds the whole poster or
+ * its three panels; one that holds both needs to be told which was bought.
+ * Null when that is not known, so nothing is printed at a guess.
+ */
+export function printFilesFor(names: string[], sizeId: SizeId, split?: boolean): string[] | null {
+  const all = printFileNames(names, sizeId);
+  const panels = all.filter((name) => panelOf(name) !== null);
+  const whole = all.filter((name) => panelOf(name) === null);
+  if (panels.length === 0 || whole.length === 0) return all;
+  return split === undefined ? null : split ? panels : whole;
+}
+
+/** "A4-p2.png" → 1, "A4.png" → null. */
+export function panelOf(name: string): number | null {
+  const match = name.match(/-p(\d+)\.png$/i);
+  return match ? Number(match[1]) - 1 : null;
 }
 
 /** The Shopify hosts a customer's artwork can legitimately come from. */

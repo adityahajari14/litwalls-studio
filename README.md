@@ -108,10 +108,23 @@ they can be restored for 30 days.
 
 ## Orders: customer print files
 
-The **Orders** page turns what customers bought into print-ready files in Drive.
-Nothing runs on its own: press **Check new orders** and Studio reads the last 45
-days of Shopify orders that are not yet marked, then works through them one at a
-time (the upscaler is the slow part, about a minute a photo).
+The **Orders** page turns what customers bought into sheets for the print provider.
+Nothing runs on its own: press **Check new orders** and Studio lists the last 45
+days of Shopify orders that are not yet marked. Tick the ones to print together
+and press **Start job**. Everything after that happens per job:
+
+1. **New orders**: tick, then start a job (or add them to one whose sheets are not
+   made yet).
+2. **Jobs in progress**: Studio prepares the job's files one order at a time (the
+   upscaler is the slow part, about a minute a photo). A second job waits its turn.
+   When every order is ready, **Preview** shows the sheets and **Make sheets** makes
+   them. Sheets never mix jobs.
+3. **Finished jobs**: **Download ZIP**, as often as needed.
+
+Cancelling a job sends its orders back to New orders and keeps the files already
+made. A failed order holds its job up until you press **Retry**, take it out of the
+job, or (for a line that can never be made) press **Print without this item**.
+Orders finished before jobs existed are under **Earlier orders**.
 
 - **Custom Poster** and **Custom Split Poster** lines are handled. Studio makes
   the size the customer bought and no other: `A4.png` for a poster, `A4-p1.png`
@@ -121,7 +134,7 @@ time (the upscaler is the slow part, about a minute a photo).
 - Files go to Drive under `Litwalls Orders / #1012 / <product> - <size>`, along
   with the customer's untouched `original`. Local work files are deleted once
   they are uploaded.
-- When every line of an order is done, Studio sets the order's
+- Once its job's sheets are made, Studio sets the order's
   `custom.print_files` metafield to the Drive folder and adds the tag
   `print-files-ready`; that tag is how Studio knows not to pick the order up
   again. It does not touch the order note, so the Drive-links Flow above is
@@ -136,48 +149,45 @@ time (the upscaler is the slow part, about a minute a photo).
 - The **free-gift pack** is made exactly like a paid set (its Drive folder is
   marked "(free gift)"). If the customer never added photos to it there is
   nothing to print: the line is noted and counted as done.
-- Order tags are set only when every print of an order is on a sheet.
+- Catalogue posters are downloaded from their Drive folder for the sheets.
 
 ### Sheets
 
-Press **Make sheets** (the Sheets card on the Orders page) to put the waiting
-prints on 11.5 × 17.5 in sheets. Studio never makes a sheet by itself, and a
-partly filled sheet is made whenever you press the button.
+Two papers. The files are half an inch smaller each way, and are to be printed at
+100%, centred, never "fit to page".
 
-- One print type per sheet: 18 mini (turned sideways, which fits two more than
-  upright), 12 retro 3.5 × 4.2, or 4 retro A6.
-- **Safe margin.** Nothing (print, cut mark or number) goes closer than 0.2 in
-  to the paper's edge, since a printer cannot print right to it. Set
-  `ORDERS_SHEET_MARGIN_IN` to change it. At 0 the paper holds 21 mini and 6 A6;
-  A6 needs 17.48 of the paper's 17.5 in for three rows, so any margin costs it
-  a row.
-- Prints from one order are kept together where they fit. If keeping them whole
-  would cost an extra sheet, an order is split across two, so the sheet count is
-  always the minimum.
-- Cut marks run along every print edge into the gutters and margins. Mini and A6
-  sheets use the full 17.5 in, so their rows touch: the cut is marked in the
-  gutters between columns and the side margins, never on a print.
-- The order number (`#1012`) is printed against the left edge of each print,
-  reading upward, outside the print.
-- Each sheet is a 300 dpi JPEG, uploaded with a packing list (`.txt`: which orders
-  are in each row) to `Litwalls Orders / Sheets / <print type>`. The packing list
-  holds order numbers only.
-- The paper size and borders mirror the storefront (`npm run check:drift`).
+| Paper | File | Holds |
+|---|---|---|
+| 12 × 18 | 11.5 × 17.5 in | Retro and Mini Pocket prints: 18 mini, 12 retro 3.5 × 4.2 or 4 retro A6 |
+| 13 × 19 | 12.5 × 18.5 in | Posters: 4 A5, 2 A4, 1 A3 or one 13 × 19 |
+
+- Sizes on the same paper are mixed in rows, one size to a row (an A4 and two A5
+  share a sheet). Studio always uses the fewest sheets; the preview says what a
+  part-filled sheet still has room for.
+- **White border.** A5, A4 and A3 artwork is printed complete at full size with a
+  white border outside it (3, 4 and 6 mm), and the cut marks are outside the
+  border. The sizes are in `src/lib/orders/pieces.ts`. Split-poster panels in A4
+  and A3 have no border: their marks are at the edge of the artwork. A 13 × 19
+  fills its file, so the paper's own 0.25 in edge is its border and it is not cut.
+- **Safe margin**, 12 × 18 only: nothing (print, cut mark or number) goes closer than
+  0.2 in to the file's edge. Set `ORDERS_SHEET_MARGIN_IN` to change it.
+- The order number (`#1012`) is printed outside the cut line; split panels add
+  `1/3` to `3/3`. A 13 × 19 has no room for it, so it is in the file name.
+- The ZIP has a folder per paper and `Read me first.txt`: how to print, how many
+  sheets, and which orders are in each row. It holds order numbers only. New sheets
+  are not uploaded to Drive; each order's own print files still are.
+- Jobs are kept in `workspace/print-jobs/<number>/`.
+- The paper size and borders of retro and mini prints mirror the storefront
+  (`npm run check:drift`).
 - **Trial runs.** `STUDIO_ORDERS_DRY_RUN=1` stops Studio writing to Shopify (no
-  metafield, no tag) and keeps each sheet's JPEG and packing list in
-  `workspace/sheets/`, so made-up orders can be run through safely.
+  metafield, no tag). Drive uploads still happen.
 - The Shopify token needs `read_orders` and `write_orders` (plus
   `read_all_orders` for anything older than 60 days).
 - Privacy: only the order number, date and line items are requested from
   Shopify. Customer names, addresses and contact details are never fetched.
-- The page filters orders by **Needs attention / In progress / Waiting for a sheet /
-  Done** (each with a count) and lists the newest 25 until you press Show all.
-  Each order links to its Drive folder and its Shopify admin page; each line to
-  its own folder and, for photo sets, the numbers of the sheets its prints went on.
-  A failed order (or one stopped by Drive being disconnected) has a Retry /
-  Try again button that carries on where it stopped.
-- Tests: `tests/orders-*.test.ts` cover the line parsing, crop notes, and the
-  image framing with synthetic photos.
+- **Find order number** searches new orders, jobs and earlier orders at once.
+- Tests: `tests/orders-*.test.ts` cover the line parsing, crop notes, image
+  framing, sheet layout, and a job from start to ZIP with a stand-in for Drive.
 
 ## Notes
 

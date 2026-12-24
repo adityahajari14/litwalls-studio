@@ -1,7 +1,9 @@
 import "server-only";
 
-import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { rm, stat } from "node:fs/promises";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 import { getAccessToken } from "@/lib/drive/auth";
 import { err, ok, type Result } from "@/lib/result";
@@ -260,6 +262,45 @@ export async function listFolderFiles(
     `'${escapeQuery(folderId)}' in parents and ${FILE_QUERY}`,
     "id,name",
   );
+}
+
+/**
+ * Fetch a file's bytes to disk. Checked against the size Drive says it is, so
+ * a connection that drops part way is an error and not half a poster.
+ */
+export async function downloadFile(fileId: string, localPath: string): Promise<Result<void>> {
+  const info = await driveJson(`${API}/files/${encodeURIComponent(fileId)}?fields=name,size`, {
+    label: "Drive file lookup failed",
+  });
+  if (!info.ok) return info;
+  const name = String(info.value.name ?? "the file");
+
+  const token = await getAccessToken();
+  if (!token.ok) return token;
+  try {
+    const response = await fetch(`${API}/files/${encodeURIComponent(fileId)}?alt=media`, {
+      headers: { Authorization: `Bearer ${token.value}` },
+      cache: "no-store",
+      signal: AbortSignal.timeout(CHUNK_TIMEOUT_MS),
+    });
+    if (!response.ok || !response.body) {
+      return err(`Could not download ${name} from Drive: ${response.status} ${response.statusText}`);
+    }
+    await pipeline(
+      Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]),
+      createWriteStream(localPath),
+    );
+    const got = (await stat(localPath)).size;
+    if (info.value.size !== undefined && got !== Number(info.value.size)) {
+      throw new Error("the file arrived incomplete");
+    }
+    return ok(undefined);
+  } catch (cause) {
+    await rm(localPath, { force: true }).catch(() => undefined);
+    return err(
+      `Could not download ${name} from Drive: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+  }
 }
 
 const SHORTCUT_MIME = "application/vnd.google-apps.shortcut";

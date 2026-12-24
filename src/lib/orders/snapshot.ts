@@ -1,13 +1,22 @@
 import "server-only";
 
 import { driveConnected } from "@/lib/drive/auth";
-import { PHOTO_FORMATS } from "@/lib/orders/photo-formats";
-import { summarisePool } from "@/lib/orders/pool-plan";
+import { listPrintJobs, type PrintJob } from "@/lib/orders/job-store";
+import { PIECES } from "@/lib/orders/pieces";
+import { collectPrints } from "@/lib/orders/pool-plan";
 import { listSheets } from "@/lib/orders/pool-store";
-import { isActive, isStopping, queueStatus } from "@/lib/orders/process";
-import { sheetJobState } from "@/lib/orders/sheets";
+import { isActive, jobWork, ordersInJobs } from "@/lib/orders/process";
+import { planSheets, roomLeft } from "@/lib/orders/sheet-layout";
+import { sheetContents, sheetOrders } from "@/lib/orders/sheets";
 import { listOrders } from "@/lib/orders/store";
-import { viewOrder, type OrdersPayload } from "@/lib/orders/view";
+import type { StudioOrder } from "@/lib/orders/types";
+import {
+  jobState,
+  viewOrder,
+  type JobView,
+  type OrdersPayload,
+  type SheetView,
+} from "@/lib/orders/view";
 
 /** Shopify admin's orders address for this store, or undefined if the store is not configured. */
 function adminOrdersUrl(): string | undefined {
@@ -17,35 +26,74 @@ function adminOrdersUrl(): string | undefined {
     : undefined;
 }
 
-/** How many sheets the screen lists. */
-const RECENT_SHEETS = 10;
+/** The sheets a prepared job would get if they were made now. */
+function plannedSheets(orders: StudioOrder[]): SheetView[] {
+  return planSheets(collectPrints(orders)).map((sheet) => {
+    const room = roomLeft(sheet)
+      .map(({ piece, count }) => `${count} × ${PIECES[piece].label}`)
+      .join(" or ");
+    return {
+      paper: sheet.paper,
+      contents: sheetContents(sheet),
+      orders: sheetOrders(sheet),
+      ...(room ? { room } : {}),
+    };
+  });
+}
+
+function viewJob(job: PrintJob, orders: StudioOrder[]): JobView {
+  const work = jobWork(job.number);
+  const state = jobState(job, orders.map((order) => order.status), work);
+  const items = orders.flatMap((order) => order.items);
+  const running = orders.find((order) => isActive(order.id));
+  const activity =
+    work?.activity ?? (running?.activity ? `${running.name}: ${running.activity}` : undefined);
+
+  return {
+    number: job.number,
+    createdAt: job.createdAt,
+    state,
+    ...(activity && state !== "queued" ? { activity } : {}),
+    ...(job.error ? { error: job.error } : {}),
+    prepared: items.filter((item) => item.status === "pooled" || item.status === "done").length,
+    items: items.length,
+    orders: orders.map((order) => viewOrder(order, isActive(order.id), adminOrdersUrl())),
+    sheets:
+      job.sheets?.map(({ paper, contents, orders: names }) => ({ paper, contents, orders: names })) ??
+      (state === "ready" ? plannedSheets(orders) : []),
+    ...(job.sheetsAt ? { sheetsAt: job.sheetsAt } : {}),
+    version: job.sheetsAt ?? String(Math.max(0, ...orders.map((order) => order.updatedAt))),
+  };
+}
 
 /** What the Orders screen shows right now: read by the page and by its polling. */
 export async function ordersSnapshot(): Promise<OrdersPayload> {
-  const [orders, connected, sheets] = await Promise.all([
+  const [orders, jobs, connected, sheets] = await Promise.all([
     listOrders(),
+    listPrintJobs(),
     driveConnected(),
     listSheets(),
   ]);
 
+  const byId = new Map(orders.map((order) => [order.id, order]));
+  const taken = ordersInJobs(jobs);
+  const loose = orders.filter((order) => !taken.has(order.id));
+  const view = (order: StudioOrder) => viewOrder(order, isActive(order.id), adminOrdersUrl());
+
   return {
     driveConnected: connected,
-    queue: queueStatus(),
-    orders: orders.map((order) =>
-      viewOrder(order, isActive(order.id), adminOrdersUrl(), isStopping(order.id)),
+    newOrders: loose.filter((order) => order.status !== "done").map(view),
+    jobs: jobs
+      .filter((job) => !job.cancelled)
+      .map((job) =>
+        viewJob(
+          job,
+          job.orderIds.flatMap((id) => byId.get(id) ?? []),
+        ),
+      ),
+    earlier: loose.filter((order) => order.status === "done").map(view),
+    oldSheets: Object.fromEntries(
+      sheets.flatMap((sheet) => (sheet.driveUrl ? [[sheet.number, sheet.driveUrl]] : [])),
     ),
-    pool: summarisePool(orders),
-    sheetJob: { ...sheetJobState() },
-    sheets: sheets.slice(0, RECENT_SHEETS).map((sheet) => ({
-      number: sheet.number,
-      label: PHOTO_FORMATS[sheet.formatId]?.label ?? sheet.formatId,
-      fileName: sheet.fileName,
-      createdAt: sheet.createdAt,
-      prints: sheet.prints,
-      capacity: sheet.capacity,
-      orders: sheet.orders,
-      packing: sheet.packing,
-      ...(sheet.driveUrl ? { driveUrl: sheet.driveUrl } : {}),
-    })),
   };
 }

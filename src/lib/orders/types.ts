@@ -1,4 +1,5 @@
 import type { PhotoFormatId } from "@/lib/orders/photo-formats";
+import type { PieceId } from "@/lib/orders/pieces";
 import type { SizeId } from "@/lib/print/types";
 
 /**
@@ -11,8 +12,11 @@ import type { SizeId } from "@/lib/print/types";
  * bought, and files them to Drive.
  *
  * A catalogue poster's print files already exist in its own Drive folder
- * (the product's custom.drive_folder link), so for those Studio only puts a
- * shortcut to the right size in the order's folder.
+ * (the product's custom.drive_folder link), so for those Studio puts a
+ * shortcut to the right size in the order's folder and fetches a copy.
+ *
+ * Every print then waits in the print pool until the sheets of its order's job
+ * are made (see `job-store.ts`).
  */
 
 /**
@@ -28,8 +32,8 @@ export type OrderItemKind = "poster" | "split" | "photo-set" | "catalogue";
 /**
  * waiting     found, not started
  * processing  being prepared or uploaded right now
- * pooled      photo prints are made and on Drive, waiting to go on a sheet
- * done        print files are on Drive (a photo set: every print is on a sheet)
+ * pooled      its prints are made, waiting to go on a sheet
+ * done        every print is on a sheet
  * failed      something went wrong; `error` says what
  * later       a kind Studio cannot prepare yet (the free-gift pack)
  */
@@ -38,7 +42,7 @@ export type ItemStatus = "waiting" | "processing" | "pooled" | "done" | "failed"
 /**
  * waiting     found, queued or not started
  * processing  at least one item is being prepared
- * done        every item is on Drive and the order is marked in Shopify
+ * done        every item is on a sheet and the order is marked in Shopify
  * partial     everything Studio can do is done, but some prints still wait for a
  *             sheet, or some items are for later
  * failed      at least one item failed
@@ -54,13 +58,15 @@ export type OrderPhoto = {
 };
 
 /**
- * One bordered print of a photo set, made and waiting for (or already on) a
- * sheet. The file lives in the print pool, not in the order's work folder,
+ * One print, made and waiting for (or already on) a sheet: a bordered photo
+ * print, a poster, or one panel of a split. The file lives in the print pool, not in the order's work folder,
  * because it has to outlive the order's processing until its sheet is made.
  */
 export type PoolPrint = {
-  /** Which photo of the line: 0 for "Artwork". */
+  /** Which photo of the line: 0 for "Artwork". For a split, which panel, from 0. */
   index: number;
+  /** What it is on a sheet. Photo prints from before jobs have none: their item's `format`. */
+  piece?: PieceId;
   /** The print's PNG, relative to the pool folder. */
   file: string;
   /** How many of this print the customer bought (the line's quantity). */
@@ -91,18 +97,22 @@ export type OrderItem = {
   photos: OrderPhoto[];
   status: ItemStatus;
   error?: string;
+  /** Why it failed, when its job was told to print without it. Undone if the order leaves the job. */
+  leftOut?: string;
   /** Things worth a look that did not stop the item, e.g. a very small photo. */
   warnings: string[];
   /** Drive folder holding this item's files. */
   folderId?: string;
   /** Names of the files that are on Drive for this item. */
   files: string[];
-  /** For a photo set: its prints, once they are made. */
+  /** Its prints, once they are made. */
   prints?: PoolPrint[];
-  /** For a photo set: the numbers of the sheets its prints went on. */
+  /** From before jobs: the numbers of the sheets its prints went on. */
   sheets?: number[];
   /** For a catalogue poster: the Drive folder holding its print files. */
   printFolderId?: string;
+  /** For a catalogue poster: whether the product is a split poster, when known. */
+  split?: boolean;
 };
 
 export type StudioOrder = {

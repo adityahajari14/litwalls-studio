@@ -8,19 +8,18 @@ export const metadata = { title: "Orders · Litwalls Studio" };
 export const dynamic = "force-dynamic";
 
 /**
- * Customer orders that came with their own photos.
+ * Customer orders, printed in jobs.
  *
- * Studio does not watch Shopify. Pressing "Check new orders" looks once;
- * "Start preparing" then prepares what was found at the size the customer bought
- * and files it to Drive, order by order. Retro and mini prints wait here until "Make sheets"
- * puts them on 11.5 × 17.5 sheets, several orders to a sheet.
+ * Studio does not watch Shopify. "Check new orders" looks once; the orders
+ * chosen for a job are then prepared together, put on 12 × 18 and 13 × 19
+ * sheets together, and downloaded as one ZIP for the print provider.
  */
 export default async function OrdersPage() {
   return (
     <main className="mx-auto w-full max-w-4xl px-6 py-8">
       <PageHeader
         title="Orders"
-        meta="Customer photos, prepared at the size each customer bought and filed to Google Drive."
+        meta="Group orders into a job, make its sheets, and download them for your print provider."
       />
       <div className="mt-6">
         <OrdersPanel initial={await ordersSnapshot()} />

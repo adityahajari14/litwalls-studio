@@ -1,268 +1,252 @@
 import "server-only";
 
 import { existsSync } from "node:fs";
-import { rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
-import { driveConnected } from "@/lib/drive/auth";
-import { ensureFolder, findFile, uploadFile } from "@/lib/drive/files";
-import { finishOrder, ordersRoot, save } from "@/lib/orders/lifecycle";
-import { PHOTO_FORMAT_IDS, PHOTO_FORMATS, type PhotoFormatId } from "@/lib/orders/photo-formats";
-import { collectPool, type PoolEntry } from "@/lib/orders/pool-plan";
+import { safeFolderName } from "@/lib/drive/naming";
 import {
-  nextSheetNumber,
-  poolAbsolutePath,
-  SHEETS_DIR,
-  writeSheetRecord,
-  type SheetRecord,
-} from "@/lib/orders/pool-store";
-import { renderSheet } from "@/lib/orders/sheet-draw";
-import { assignSheets, packingList, sheetGrid } from "@/lib/orders/sheet-layout";
-import { listOrders, readOrder } from "@/lib/orders/store";
+  jobName,
+  printJobDir,
+  printJobFiles,
+  readPrintJob,
+  sheetPreviewFile,
+  updatePrintJob,
+  type JobSheet,
+  type PrintJob,
+} from "@/lib/orders/job-store";
+import { finishOrder, save } from "@/lib/orders/lifecycle";
+import { PAPERS, PIECES, type PieceId } from "@/lib/orders/pieces";
+import { collectPrints, type PrintEntry } from "@/lib/orders/pool-plan";
+import { deletePooled, poolAbsolutePath, thumbPath } from "@/lib/orders/pool-store";
+import { writeThumb } from "@/lib/orders/print-files";
+import { drawSheet } from "@/lib/orders/sheet-draw";
+import { planSheets, sheetPieces, type Sheet } from "@/lib/orders/sheet-layout";
+import { readOrder } from "@/lib/orders/store";
+import type { StudioOrder } from "@/lib/orders/types";
 import { ensureDir } from "@/lib/pipeline/paths";
 
 /**
- * Make sheets from the waiting prints.
+ * Making a job's sheets.
  *
- * Runs on the order worker's queue, so it never reads the pool while an order
- * is still writing to it. Each sheet is finished completely — drawn, uploaded,
- * recorded, its prints marked — before the next is started, so a failure part
- * way through leaves the earlier sheets properly accounted for and the rest
- * still waiting.
+ * All of them are drawn into a side folder first, then moved into place and
+ * recorded together, so a job either has its complete set of sheets or none.
+ * Only then are its prints marked as printed, its orders marked in Shopify and
+ * the pooled files deleted. That second half can be run again at any time: a
+ * job whose sheets exist never draws them twice.
  */
 
-export type SheetJobState = {
-  running: boolean;
-  activity?: string;
-  /** The last problem, kept until the next run. */
-  error?: string;
-  /** How many sheets the last run made. */
-  made?: number;
-};
+/** How big the screen's pictures of a sheet are, against the real thing. */
+const PREVIEW_SCALE = 0.2;
 
-const holder = globalThis as typeof globalThis & { __litwallsSheetJob?: SheetJobState };
-
-export function sheetJobState(): SheetJobState {
-  holder.__litwallsSheetJob ??= { running: false };
-  return holder.__litwallsSheetJob;
+export async function jobOrders(job: PrintJob): Promise<StudioOrder[]> {
+  const orders = await Promise.all(job.orderIds.map((id) => readOrder(id)));
+  return orders.filter((order): order is StudioOrder => order !== null);
 }
 
-/** The Drive folder a print type's sheets go in: Litwalls Orders / Sheets / <type>. */
-async function sheetsFolder(formatId: PhotoFormatId): Promise<string> {
-  const root = await ordersRoot();
-  const sheets = await ensureFolder("Sheets", root);
-  if (!sheets.ok) throw new Error(sheets.error);
-  const folder = await ensureFolder(PHOTO_FORMATS[formatId].fileLabel, sheets.value);
-  if (!folder.ok) throw new Error(folder.error);
-  return folder.value;
+/** "2 × A4, 1 × A5". */
+export function describePieces(pieces: PieceId[]): string {
+  const counts = new Map<PieceId, number>();
+  for (const piece of pieces) counts.set(piece, (counts.get(piece) ?? 0) + 1);
+  return [...counts].map(([piece, count]) => `${count} × ${PIECES[piece].label}`).join(", ");
 }
 
-async function uploadOnce(options: {
-  localPath: string;
-  name: string;
-  parentId: string;
-  mimeType: string;
-}): Promise<string> {
-  const bytes = (await stat(options.localPath)).size;
-  const existing = await findFile(options.name, options.parentId, bytes);
-  if (!existing.ok) throw new Error(existing.error);
-  if (existing.value) return existing.value;
+export function sheetContents(sheet: Sheet<PrintEntry>): string {
+  return describePieces(sheetPieces(sheet).map((placed) => placed.piece));
+}
 
-  const sent = await uploadFile(options);
-  if (!sent.ok) throw new Error(sent.error);
-  return sent.value;
+export function sheetOrders(sheet: Sheet<PrintEntry>): string[] {
+  return [...new Set(sheetPieces(sheet).map((placed) => placed.entry.orderName))];
+}
+
+/** Where each sheet goes in the ZIP, numbered within its paper size. */
+export function sheetFiles(sheets: Sheet<PrintEntry>[]): string[] {
+  const next = new Map<string, number>();
+  return sheets.map((sheet) => {
+    const number = (next.get(sheet.paper) ?? 0) + 1;
+    next.set(sheet.paper, number);
+    let name = `${sheet.paper}-${String(number).padStart(2, "0")}`;
+
+    // A 13 × 19 poster has no room for its order number, so its name carries it.
+    const [first] = sheetPieces(sheet);
+    if (PIECES[first.piece].fullSheet) {
+      const { orderName, title, panel } = first.entry;
+      const poster = title.replace(/\s*\|.*$/, "").slice(0, 60);
+      name += ` - ${orderName} - ${poster}${panel ? ` (panel ${panel} of 3)` : ""}`;
+    }
+    return `${sheet.paper} paper/${safeFolderName(name)}.jpg`;
+  });
+}
+
+/** The note in the ZIP: how to print it, and what is on every sheet. No customer details. */
+export function printNote(jobNumber: number, sheets: Sheet<PrintEntry>[], made: Date): string {
+  const files = sheetFiles(sheets);
+  const lines = [
+    `Litwalls print job ${jobName(jobNumber)} - ${made.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}`,
+    "",
+    "PRINT",
+  ];
+  for (const paper of Object.values(PAPERS)) {
+    const count = sheets.filter((sheet) => sheet.paper === paper.id).length;
+    if (count === 0) continue;
+    lines.push(
+      `  ${count} sheet${count === 1 ? "" : "s"} on ${paper.id.replace("x", " x ")} inch paper (folder "${paper.id} paper", each file is ${paper.fileSize})`,
+    );
+  }
+  lines.push(
+    "",
+    "  Print every file once, at 100% (actual size), centred on the paper.",
+    "  Do not use \"fit to page\" or \"scale to fit\".",
+    "",
+    "CUT",
+    "  Cut on the marks. The white border around A5, A4 and A3 posters stays on.",
+    "  13 x 19 posters are not cut.",
+    "",
+    "WHAT IS ON EACH SHEET",
+  );
+  sheets.forEach((sheet, index) => {
+    lines.push("", `  ${files[index].split("/").pop()}`);
+    sheet.rows.forEach((row, at) => {
+      const spots = row.placed.map(({ entry }) => entry.label).join("   ");
+      lines.push(`    Row ${at + 1} (${plain(PIECES[row.spec.piece].label)}):  ${spots}`);
+    });
+  });
+  return `${lines.join("\r\n")}\r\n`;
+}
+
+/** Notepad at a print shop may not know the typographic marks. */
+function plain(text: string): string {
+  return text.replaceAll("″", '"').replaceAll("×", "x");
+}
+
+/** One waiting sheet as a small picture, exactly as it would be made now. */
+export async function drawPreview(sheet: Sheet<PrintEntry>): Promise<Buffer> {
+  await Promise.all(
+    [...new Set(sheetPieces(sheet).map(({ entry }) => entry.file))].map(async (file) => {
+      if (!existsSync(thumbPath(file))) await writeThumb(file);
+    }),
+  );
+  return drawSheet(sheet, (entry) => thumbPath(entry.file), PREVIEW_SCALE);
+}
+
+/** The picture of sheet `index`: from disk once made, drawn from the plan before. */
+export async function sheetPreview(job: PrintJob, index: number): Promise<Buffer | null> {
+  if (job.sheetsAt) return readFile(sheetPreviewFile(job.number, index)).catch(() => null);
+  const sheet = planSheets(collectPrints(await jobOrders(job)))[index];
+  return sheet ? drawPreview(sheet) : null;
 }
 
 /**
- * Prints whose file has gone missing cannot be put on a sheet. Their item is
- * failed with a plain reason rather than the whole job stopping on them.
+ * Prints whose file has gone missing cannot be put on a sheet. Their item fails
+ * with a plain reason, and no sheets are made until it is made again.
  */
-async function dropMissing(entries: PoolEntry[]): Promise<PoolEntry[]> {
-  const missing = new Set<string>();
-  for (const entry of entries) {
-    if (!existsSync(poolAbsolutePath(entry.file))) {
-      missing.add(`${entry.ref.orderId}:${entry.ref.itemIndex}`);
+async function failMissing(orders: StudioOrder[]): Promise<boolean> {
+  let missing = false;
+  for (const order of orders) {
+    let changed = false;
+    for (const item of order.items) {
+      if (item.status !== "pooled") continue;
+      if ((item.prints ?? []).every((print) => existsSync(poolAbsolutePath(print.file)))) continue;
+      item.status = "failed";
+      item.error = "A print file went missing before its sheet was made. Retry to make it again.";
+      item.prints = undefined;
+      changed = true;
+    }
+    if (changed) {
+      missing = true;
+      await finishOrder(order);
     }
   }
-
-  for (const key of missing) {
-    const [orderId, itemIndex] = key.split(":");
-    const order = await readOrder(orderId);
-    const item = order?.items[Number(itemIndex)];
-    if (!order || !item) continue;
-
-    item.status = "failed";
-    item.error = "A print file went missing before its sheet was made. Retry to make it again.";
-    item.prints = undefined;
-    await save(order);
-    await finishOrder(order);
-  }
-
-  return entries.filter((entry) => !missing.has(`${entry.ref.orderId}:${entry.ref.itemIndex}`));
+  return missing;
 }
 
-/**
- * Make sheets for the given print types (all of them when none are given).
- * Partly filled sheets are made too: this only ever runs because someone asked.
- */
-export async function makeSheets(only?: PhotoFormatId[]): Promise<{ made: number }> {
-  const state = sheetJobState();
-  state.running = true;
-  state.error = undefined;
-  state.made = 0;
-  state.activity = "Looking at the waiting prints";
-
-  try {
-    if (!(await driveConnected())) {
-      throw new Error("Google Drive is not connected. Connect it in Settings, then try again.");
+/** Move a finished folder into place, over whatever a stopped run left there. */
+async function replaceFolder(from: string, to: string): Promise<void> {
+  await rm(to, { recursive: true, force: true });
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (cause) {
+      // Windows refuses while anything (a virus scanner) still has a file open.
+      if (attempt >= 8) throw cause;
+      await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)));
     }
-
-    const formats = only?.length ? only : PHOTO_FORMAT_IDS;
-    let made = 0;
-
-    for (const formatId of formats) {
-      const pool = collectPool(await listOrders());
-      const entries = await dropMissing(pool.get(formatId) ?? []);
-      if (entries.length === 0) continue;
-
-      const grid = sheetGrid(formatId);
-      const byKey = new Map<string, PoolEntry[]>();
-      for (const entry of entries) {
-        byKey.set(entry.cell.printKey, [...(byKey.get(entry.cell.printKey) ?? []), entry]);
-      }
-
-      const plan = assignSheets(
-        entries.map((entry) => entry.cell),
-        grid.capacity,
-      );
-      const folderId = await sheetsFolder(formatId);
-
-      for (const cells of plan) {
-        // Hand each cell its entry: a print with several copies has several
-        // identical cells, and each takes one.
-        const used = cells.map((cell) => byKey.get(cell.printKey)!.shift()!);
-
-        const number = await nextSheetNumber();
-        const pad = String(number).padStart(4, "0");
-        const label = PHOTO_FORMATS[formatId].fileLabel;
-        const fileName = `Sheet ${pad} - ${label}.jpg`;
-        const packing = packingList({
-          sheetNumber: number,
-          formatId,
-          cells,
-          made: new Date(),
-        });
-
-        state.activity = `Sheet ${made + 1}: drawing ${cells.length} prints`;
-        await ensureDir(SHEETS_DIR);
-        const jpg = join(SHEETS_DIR, `${pad}.jpg`);
-        const txt = join(SHEETS_DIR, `${pad}.txt`);
-
-        try {
-          await renderSheet({
-            formatId,
-            prints: used.map((entry) => ({
-              file: poolAbsolutePath(entry.file),
-              orderName: entry.cell.orderName,
-            })),
-            outPath: jpg,
-          });
-          await writeFile(txt, packing, "utf8");
-
-          state.activity = `Sheet ${made + 1}: uploading to Drive`;
-          const driveFileId = await uploadOnce({
-            localPath: jpg,
-            name: fileName,
-            parentId: folderId,
-            mimeType: "image/jpeg",
-          });
-          await uploadOnce({
-            localPath: txt,
-            name: `Sheet ${pad} - ${label} - packing list.txt`,
-            parentId: folderId,
-            mimeType: "text/plain",
-          });
-
-          const counts = new Map<string, number>();
-          for (const cell of cells) counts.set(cell.orderName, (counts.get(cell.orderName) ?? 0) + 1);
-
-          const record: SheetRecord = {
-            number,
-            formatId,
-            fileName,
-            createdAt: new Date().toISOString(),
-            prints: cells.length,
-            capacity: grid.capacity,
-            orders: [...counts].map(([name, prints]) => ({ name, prints })),
-            packing,
-            driveFileId,
-            driveUrl: `https://drive.google.com/file/d/${driveFileId}/view`,
-          };
-          await writeSheetRecord(record);
-        } finally {
-          // A trial run keeps the sheet files so they can be looked at.
-          if (process.env.STUDIO_ORDERS_DRY_RUN !== "1") {
-            await Promise.all([rm(jpg, { force: true }), rm(txt, { force: true })]);
-          }
-        }
-
-        await markSheeted(used, number);
-        made += 1;
-        state.made = made;
-      }
-    }
-
-    state.activity = undefined;
-    return { made };
-  } catch (cause) {
-    state.error = cause instanceof Error ? cause.message : String(cause);
-    state.activity = undefined;
-    console.error("[sheets] failed", cause);
-    return { made: state.made ?? 0 };
-  } finally {
-    state.running = false;
-    state.activity = undefined;
   }
 }
 
 /**
- * Record that these prints are now on an uploaded sheet. An item whose every
- * print is on a sheet is done; an order whose items are all done is marked in
- * Shopify. The pooled files that are no longer needed are deleted.
+ * Make every sheet of a job, or, when they are made already, just finish what
+ * comes after. Throws with a plain reason when it cannot.
  */
-async function markSheeted(used: PoolEntry[], sheetNumber: number): Promise<void> {
-  const perOrder = new Map<string, PoolEntry[]>();
-  for (const entry of used) {
-    perOrder.set(entry.ref.orderId, [...(perOrder.get(entry.ref.orderId) ?? []), entry]);
+export async function makeJobSheets(
+  number: number,
+  report: (activity: string) => void = () => undefined,
+): Promise<void> {
+  let job = await readPrintJob(number);
+  if (!job || job.cancelled) return;
+
+  if (!job.sheetsAt) {
+    const orders = await jobOrders(job);
+    const unready = orders.filter((order) =>
+      order.items.some((item) => item.status !== "pooled" && item.status !== "done"),
+    );
+    if (unready.length > 0) {
+      throw new Error(`Not ready yet: ${unready.map((order) => order.name).join(", ")}.`);
+    }
+    if (await failMissing(orders)) return;
+
+    const sheets = planSheets(collectPrints(orders));
+    if (sheets.length === 0) throw new Error("There is nothing to print in this job.");
+
+    const made = new Date();
+    const files = sheetFiles(sheets);
+    const temp = join(printJobDir(number), "files.tmp");
+    await rm(temp, { recursive: true, force: true });
+
+    for (const [index, sheet] of sheets.entries()) {
+      report(`Drawing sheet ${index + 1} of ${sheets.length}`);
+      const path = join(temp, files[index]);
+      await ensureDir(dirname(path));
+      await writeFile(path, await drawSheet(sheet, (entry) => poolAbsolutePath(entry.file)));
+
+      const preview = sheetPreviewFile(number, index);
+      await ensureDir(dirname(preview));
+      await writeFile(preview, await drawPreview(sheet));
+    }
+    await writeFile(join(temp, "Read me first.txt"), printNote(number, sheets, made), "utf8");
+    await replaceFolder(temp, printJobFiles(number));
+
+    const record: JobSheet[] = sheets.map((sheet, index) => ({
+      paper: sheet.paper,
+      file: files[index],
+      contents: sheetContents(sheet),
+      orders: sheetOrders(sheet),
+    }));
+    job = await updatePrintJob(number, (now) => ({
+      ...now,
+      sheets: record,
+      sheetsAt: made.toISOString(),
+      error: undefined,
+    }));
+    if (!job) return;
   }
 
-  for (const [orderId, entries] of perOrder) {
-    const order = await readOrder(orderId);
-    if (!order) continue;
+  report("Marking the orders ready");
+  for (const order of await jobOrders(job)) await settleOrder(order);
+}
 
-    const touched = new Set<number>();
-    for (const { ref } of entries) {
-      const print = order.items[ref.itemIndex]?.prints?.[ref.printIndex];
-      if (!print) continue;
-      print.sheeted = Math.min(print.copies, print.sheeted + 1);
-      touched.add(ref.itemIndex);
-
-      const item = order.items[ref.itemIndex];
-      item.sheets = [...new Set([...(item.sheets ?? []), sheetNumber])].sort((a, b) => a - b);
-    }
-
-    for (const itemIndex of touched) {
-      const item = order.items[itemIndex];
-      const prints = item.prints ?? [];
-      if (prints.every((print) => print.sheeted >= print.copies)) {
-        item.status = "done";
-        for (const print of prints) {
-          await rm(poolAbsolutePath(print.file), { force: true }).catch(() => undefined);
-        }
-      }
-    }
-
-    await save(order);
-    await finishOrder(order);
+/** Its prints are on finished sheets: the order is done, and its pooled files can go. */
+async function settleOrder(order: StudioOrder): Promise<void> {
+  const used: string[] = [];
+  for (const item of order.items) {
+    if (item.status !== "pooled") continue;
+    item.status = "done";
+    item.prints = item.prints?.map((print) => ({ ...print, sheeted: print.copies }));
+    used.push(...(item.prints ?? []).map((print) => print.file));
   }
+  if (used.length > 0) await save(order);
+  // An order Shopify already has as ready is left alone.
+  if (order.status !== "done") await finishOrder(order);
+  await Promise.all(used.map(deletePooled));
 }

@@ -3,35 +3,44 @@ import "server-only";
 import sharp from "sharp";
 
 import { PRINT_JPEG } from "@/lib/image/print-output";
-import { PRINT_DPI, SHEET_PIXELS } from "@/lib/orders/photo-formats";
+import { PRINT_DPI } from "@/lib/orders/photo-formats";
+import { PAPERS, PIECES } from "@/lib/orders/pieces";
 import {
   cutMarks,
   labelDots,
   labelRect,
   labelText,
-  sheetGrid,
+  sheetPieces,
   type Rect,
+  type Sheet,
 } from "@/lib/orders/sheet-layout";
-import type { PhotoFormatId } from "@/lib/orders/photo-formats";
 
 /**
  * Draws one sheet: white paper, cut marks, order numbers, then the prints.
  *
- * The marks and numbers are laid down first and the prints go on top, so
- * nothing can ever show inside a print — a mark that has to cross a place where
- * prints touch is simply covered there and seen only in the gutters and margins
- * either side. The numbers are drawn as little squares rather than as text, so
- * they come out the same on any machine whatever fonts it has.
+ * The marks and numbers are laid down first and the pieces go on top, border
+ * and all, so nothing can ever show inside a piece. The numbers are drawn as
+ * little squares rather than as text, so they come out the same on any machine
+ * whatever fonts it has.
+ *
+ * Every print is converted to sRGB on the way: a poster can carry its own
+ * colour profile, and pasting its raw numbers onto a shared sheet would shift
+ * its colours.
  */
 
 const MARK_COLOUR = "#6b6b6b";
 const LABEL_COLOUR = "#000000";
+const WHITE = { r: 255, g: 255, b: 255 };
+
+/**
+ * The same quality as every other print file, without mozjpeg: on a whole sheet
+ * it takes ten times as long (3.5 s against 0.3) to save 4% of the file.
+ */
+const SHEET_JPEG = { ...PRINT_JPEG, mozjpeg: false };
 
 export type SheetPrint = {
-  /** The print's PNG at its true pixel size. */
-  file: string;
-  /** "#1012": printed beside it. */
-  orderName: string;
+  /** What is printed beside the piece: "#1012", or "#1012 2/3" for a split panel. */
+  label: string;
 };
 
 function rectsToPath(rects: Rect[]): string {
@@ -40,72 +49,99 @@ function rectsToPath(rects: Rect[]): string {
     .join("");
 }
 
-/** The marks and numbers as one transparent SVG the size of the sheet. */
-export function sheetOverlay(formatId: PhotoFormatId, orderNames: string[]): string {
-  const grid = sheetGrid(formatId);
-  const marks = cutMarks(grid, orderNames.length);
+/** The marks and numbers as one transparent SVG, `scale` times the size of the sheet. */
+export function sheetOverlay<T extends SheetPrint>(sheet: Sheet<T>, scale = 1): string {
+  const { width, height } = PAPERS[sheet.paper].pixels;
 
-  const dots: Rect[] = [];
-  orderNames.forEach((name, index) => {
-    const cell = grid.cells[index];
-    if (!cell) return;
-    const text = labelText(name);
-    if (!text) return;
-    dots.push(...labelDots(text, labelRect(cell, text)));
+  const dots = sheetPieces(sheet).flatMap(({ entry, piece, cell }) => {
+    const text = labelText(entry.label);
+    if (!text || PIECES[piece].fullSheet) return [];
+    return labelDots(sheet.paper, text, labelRect(sheet.paper, cell, text));
   });
 
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${SHEET_PIXELS.width}" height="${SHEET_PIXELS.height}" ` +
-    `viewBox="0 0 ${SHEET_PIXELS.width} ${SHEET_PIXELS.height}" shape-rendering="crispEdges">` +
-    `<path fill="${MARK_COLOUR}" d="${rectsToPath(marks)}"/>` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(width * scale)}" height="${Math.round(height * scale)}" ` +
+    `viewBox="0 0 ${width} ${height}"${scale === 1 ? ` shape-rendering="crispEdges"` : ""}>` +
+    `<path fill="${MARK_COLOUR}" d="${rectsToPath(cutMarks(sheet))}"/>` +
     `<path fill="${LABEL_COLOUR}" d="${rectsToPath(dots)}"/>` +
     `</svg>`
   );
 }
 
-/** Write the sheet as a 300 dpi JPEG. `prints` fill the grid in reading order. */
-export async function renderSheet(options: {
-  formatId: PhotoFormatId;
-  prints: SheetPrint[];
-  outPath: string;
-}): Promise<void> {
-  const { formatId, prints, outPath } = options;
-  const grid = sheetGrid(formatId);
+/** An image turned to lie the way `box` does, in sRGB, exactly `box` in size. */
+async function fitted(file: string, box: { width: number; height: number }) {
+  const meta = await sharp(file).metadata();
+  const wide = (meta.width ?? 0) > (meta.height ?? 0);
+  const turn = wide !== box.width > box.height;
 
-  if (prints.length === 0) throw new Error("A sheet needs at least one print.");
-  if (prints.length > grid.capacity) {
-    throw new Error(`${prints.length} prints do not fit on one sheet (it holds ${grid.capacity}).`);
+  // The turn is a step of its own: sharp would otherwise resize before it.
+  const source = turn ? await sharp(file).rotate(90).png({ compressionLevel: 0 }).toBuffer() : file;
+  const image = sharp(source);
+  const size = turn
+    ? { width: meta.height, height: meta.width }
+    : { width: meta.width, height: meta.height };
+  if (size.width !== box.width || size.height !== box.height) {
+    image.resize(box.width, box.height, { kernel: "lanczos3", fit: "fill" });
+  }
+  const { data, info } = await image
+    .flatten({ background: WHITE })
+    .toColourspace("srgb")
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  return { data, raw: { width: info.width, height: info.height, channels: info.channels } };
+}
+
+/**
+ * The sheet as a JPEG. `fileOf` gives each piece's image; `scale` draws a small
+ * version for the screen, from the very same layout.
+ */
+export async function drawSheet<T extends SheetPrint>(
+  sheet: Sheet<T>,
+  fileOf: (entry: T) => string,
+  scale = 1,
+): Promise<Buffer> {
+  const { width, height } = PAPERS[sheet.paper].pixels;
+  const pieces = sheetPieces(sheet);
+  if (pieces.length === 0) throw new Error("A sheet needs at least one print.");
+
+  // A 13 × 19 poster is the whole file. It keeps its own pixels and real
+  // density rather than being stretched to 300 dpi for nothing.
+  if (scale === 1 && PIECES[pieces[0].piece].fullSheet) {
+    const file = fileOf(pieces[0].entry);
+    const meta = await sharp(file).metadata();
+    const short = Math.min(meta.width!, meta.height!);
+    const long = Math.max(meta.width!, meta.height!);
+    const { data, raw } = await fitted(file, { width: short, height: long });
+    return sharp(data, { raw })
+      .withMetadata({ density: Math.round(short / (width / PRINT_DPI)) })
+      .jpeg(SHEET_JPEG)
+      .toBuffer();
   }
 
-  const overlay = Buffer.from(
-    sheetOverlay(
-      formatId,
-      prints.map((print) => print.orderName),
-    ),
+  const at = (value: number) => Math.round(value * scale);
+  const layers = await Promise.all(
+    pieces.map(async ({ entry, piece, cell, art }) => {
+      const image = await fitted(fileOf(entry), {
+        width: Math.max(1, at(art.width)),
+        height: Math.max(1, at(art.height)),
+      });
+      const placed = { input: image.data, raw: image.raw, left: at(art.x), top: at(art.y) };
+      if (PIECES[piece].border === 0) return [placed];
+      // The white border is laid down too, so no mark can show in it.
+      const border = {
+        input: { create: { width: at(cell.width), height: at(cell.height), channels: 3 as const, background: WHITE } },
+        left: at(cell.x),
+        top: at(cell.y),
+      };
+      return [border, placed];
+    }),
   );
 
-  await sharp({
-    create: {
-      width: SHEET_PIXELS.width,
-      height: SHEET_PIXELS.height,
-      channels: 3,
-      background: { r: 255, g: 255, b: 255 },
-    },
+  return sharp({
+    create: { width: at(width), height: at(height), channels: 3, background: WHITE },
   })
-    .composite([
-      { input: overlay, left: 0, top: 0 },
-      ...(await Promise.all(
-        prints.map(async (print, index) => ({
-          // Turned a quarter turn when the layout fits more that way.
-          input: grid.rotated
-            ? await sharp(print.file).rotate(90).png({ compressionLevel: 1 }).toBuffer()
-            : print.file,
-          left: grid.cells[index].x,
-          top: grid.cells[index].y,
-        })),
-      )),
-    ])
-    .withMetadata({ density: PRINT_DPI })
-    .jpeg(PRINT_JPEG)
-    .toFile(outPath);
+    .composite([{ input: Buffer.from(sheetOverlay(sheet, scale)), left: 0, top: 0 }, ...layers.flat()])
+    .withMetadata({ density: Math.round(PRINT_DPI * scale) })
+    .jpeg(scale === 1 ? SHEET_JPEG : { quality: 80 })
+    .toBuffer();
 }

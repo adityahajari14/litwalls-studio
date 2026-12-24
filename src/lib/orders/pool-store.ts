@@ -1,13 +1,14 @@
 import "server-only";
 
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, rm } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 
 import type { PhotoFormatId } from "@/lib/orders/photo-formats";
-import { WORKSPACE, writeJsonAtomic } from "@/lib/pipeline/paths";
+import type { PieceId } from "@/lib/orders/pieces";
+import { WORKSPACE } from "@/lib/pipeline/paths";
 
 /**
- * Where made-but-not-yet-sheeted prints live, and the record of every sheet.
+ * Where made-but-not-yet-sheeted prints live, and the sheets from before jobs.
  *
  * The prints are kept outside the order's own folder on purpose: an order's
  * working files are deleted the moment it has been processed, but a print has
@@ -19,13 +20,13 @@ export const SHEETS_DIR = join(WORKSPACE, "sheets");
 
 /** The pool-relative name of one print: deterministic, so a Retry overwrites rather than duplicates. */
 export function poolRelativePath(
-  formatId: PhotoFormatId,
+  piece: PieceId,
   orderId: string,
   itemIndex: number,
   photoIndex: number,
 ): string {
   const pad = (n: number) => String(n + 1).padStart(2, "0");
-  return `${formatId}/${orderId}-${pad(itemIndex)}-${pad(photoIndex)}.png`;
+  return `${piece}/${orderId}-${pad(itemIndex)}-${pad(photoIndex)}.png`;
 }
 
 /** The absolute path of a pooled print, refusing anything that points outside the pool. */
@@ -38,33 +39,31 @@ export function poolAbsolutePath(relative: string): string {
   return full;
 }
 
-/* ------------------------------------------------------------------ sheet records */
+/** The small copy of a pooled print the screen's sheet previews are drawn from. */
+export function thumbPath(relative: string): string {
+  return `${poolAbsolutePath(relative)}.thumb.jpg`;
+}
 
+/** Delete a pooled print and its small copy. */
+export async function deletePooled(relative: string): Promise<void> {
+  await Promise.all(
+    [poolAbsolutePath(relative), thumbPath(relative)].map((path) =>
+      rm(path, { force: true }).catch(() => undefined),
+    ),
+  );
+}
+
+/* ------------------------------------------------------- sheets from before jobs */
+
+/** A sheet from when prints of all orders shared one pool and sheets went to Drive. */
 export type SheetRecord = {
-  /** Running number across all print types. */
   number: number;
   formatId: PhotoFormatId;
-  fileName: string;
   createdAt: string;
-  prints: number;
-  capacity: number;
-  /** Order numbers and how many of their prints are on the sheet. */
-  orders: { name: string; prints: number }[];
-  /** The packing list, as text. */
-  packing: string;
-  driveFileId?: string;
   driveUrl?: string;
 };
 
-function sheetFile(number: number): string {
-  return join(SHEETS_DIR, `${String(number).padStart(4, "0")}.json`);
-}
-
-export async function writeSheetRecord(record: SheetRecord): Promise<void> {
-  await writeJsonAtomic(sheetFile(record.number), record);
-}
-
-/** Every sheet made so far, newest first. */
+/** Every such sheet, newest first. None are made any more. */
 export async function listSheets(): Promise<SheetRecord[]> {
   let names: string[];
   try {
@@ -88,9 +87,4 @@ export async function listSheets(): Promise<SheetRecord[]> {
   return records
     .filter((record): record is SheetRecord => record !== null)
     .sort((a, b) => b.number - a.number);
-}
-
-export async function nextSheetNumber(): Promise<number> {
-  const [latest] = await listSheets();
-  return (latest?.number ?? 0) + 1;
 }
