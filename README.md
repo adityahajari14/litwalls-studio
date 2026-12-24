@@ -169,6 +169,9 @@ Two papers. The files are half an inch smaller each way, and are to be printed a
   border. The sizes are in `src/lib/orders/pieces.ts`. Split-poster panels in A4
   and A3 have no border: their marks are at the edge of the artwork. A 13 × 19
   fills its file, so the paper's own 0.25 in edge is its border and it is not cut.
+- **Cut marks** are thin grey lines along every edge of a print, the same on both
+  papers. Cut the rows apart first, then the pieces out of each row. Where rows
+  touch, one cut does both and the line shows only at the sides and between prints.
 - **Safe margin**, 12 × 18 only: nothing (print, cut mark or number) goes closer than
   0.2 in to the file's edge. Set `ORDERS_SHEET_MARGIN_IN` to change it.
 - The order number (`#1012`) is printed outside the cut line; split panels add

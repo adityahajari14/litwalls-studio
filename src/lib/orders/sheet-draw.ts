@@ -10,6 +10,7 @@ import {
   labelDots,
   labelRect,
   labelText,
+  MARK_THICKNESS,
   sheetPieces,
   type Rect,
   type Sheet,
@@ -28,6 +29,9 @@ import {
  * its colours.
  */
 
+/** Raise this when sheets are drawn differently, so no browser keeps showing an old preview. */
+export const SHEET_LOOK = 4;
+
 const MARK_COLOUR = "#6b6b6b";
 const LABEL_COLOUR = "#000000";
 const WHITE = { r: 255, g: 255, b: 255 };
@@ -43,13 +47,32 @@ export type SheetPrint = {
   label: string;
 };
 
+/**
+ * A rectangle on a picture `scale` times the size. Its edges are rounded, not
+ * its size, so a line and the piece it runs along still meet exactly.
+ */
+function scaled(rect: Rect, scale: number): Rect {
+  const x = Math.round(rect.x * scale);
+  const y = Math.round(rect.y * scale);
+  return {
+    x,
+    y,
+    width: Math.max(1, Math.round((rect.x + rect.width) * scale) - x),
+    height: Math.max(1, Math.round((rect.y + rect.height) * scale) - y),
+  };
+}
+
 function rectsToPath(rects: Rect[]): string {
   return rects
     .map((rect) => `M${rect.x} ${rect.y}h${rect.width}v${rect.height}h${-rect.width}z`)
     .join("");
 }
 
-/** The marks and numbers as one transparent SVG, `scale` times the size of the sheet. */
+/**
+ * The marks and numbers as one transparent SVG, `scale` times the size of the
+ * sheet. A mark is always at least one whole dot thick: on a small picture it
+ * would otherwise fade away, or fall under the piece beside it.
+ */
 export function sheetOverlay<T extends SheetPrint>(sheet: Sheet<T>, scale = 1): string {
   const { width, height } = PAPERS[sheet.paper].pixels;
 
@@ -59,11 +82,13 @@ export function sheetOverlay<T extends SheetPrint>(sheet: Sheet<T>, scale = 1): 
     return labelDots(sheet.paper, text, labelRect(sheet.paper, cell, text));
   });
 
+  const thickness = Math.max(MARK_THICKNESS, Math.ceil(1 / scale));
+  const marks = cutMarks(sheet, thickness).map((mark) => scaled(mark, scale));
+
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(width * scale)}" height="${Math.round(height * scale)}" ` +
-    `viewBox="0 0 ${width} ${height}"${scale === 1 ? ` shape-rendering="crispEdges"` : ""}>` +
-    `<path fill="${MARK_COLOUR}" d="${rectsToPath(cutMarks(sheet))}"/>` +
-    `<path fill="${LABEL_COLOUR}" d="${rectsToPath(dots)}"/>` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(width * scale)}" height="${Math.round(height * scale)}">` +
+    `<path fill="${MARK_COLOUR}" shape-rendering="crispEdges" d="${rectsToPath(marks)}"/>` +
+    `<path fill="${LABEL_COLOUR}" transform="scale(${scale})"${scale === 1 ? ` shape-rendering="crispEdges"` : ""} d="${rectsToPath(dots)}"/>` +
     `</svg>`
   );
 }
@@ -121,17 +146,16 @@ export async function drawSheet<T extends SheetPrint>(
   const at = (value: number) => Math.round(value * scale);
   const layers = await Promise.all(
     pieces.map(async ({ entry, piece, cell, art }) => {
-      const image = await fitted(fileOf(entry), {
-        width: Math.max(1, at(art.width)),
-        height: Math.max(1, at(art.height)),
-      });
-      const placed = { input: image.data, raw: image.raw, left: at(art.x), top: at(art.y) };
+      const spot = scaled(art, scale);
+      const image = await fitted(fileOf(entry), { width: spot.width, height: spot.height });
+      const placed = { input: image.data, raw: image.raw, left: spot.x, top: spot.y };
       if (PIECES[piece].border === 0) return [placed];
       // The white border is laid down too, so no mark can show in it.
+      const whole = scaled(cell, scale);
       const border = {
-        input: { create: { width: at(cell.width), height: at(cell.height), channels: 3 as const, background: WHITE } },
-        left: at(cell.x),
-        top: at(cell.y),
+        input: { create: { width: whole.width, height: whole.height, channels: 3 as const, background: WHITE } },
+        left: whole.x,
+        top: whole.y,
       };
       return [border, placed];
     }),

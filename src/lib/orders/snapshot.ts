@@ -6,6 +6,7 @@ import { PIECES } from "@/lib/orders/pieces";
 import { collectPrints } from "@/lib/orders/pool-plan";
 import { listSheets } from "@/lib/orders/pool-store";
 import { isActive, jobWork, ordersInJobs } from "@/lib/orders/process";
+import { SHEET_LOOK } from "@/lib/orders/sheet-draw";
 import { planSheets, roomLeft } from "@/lib/orders/sheet-layout";
 import { sheetContents, sheetOrders } from "@/lib/orders/sheets";
 import { listOrders } from "@/lib/orders/store";
@@ -62,7 +63,7 @@ function viewJob(job: PrintJob, orders: StudioOrder[]): JobView {
       job.sheets?.map(({ paper, contents, orders: names }) => ({ paper, contents, orders: names })) ??
       (state === "ready" ? plannedSheets(orders) : []),
     ...(job.sheetsAt ? { sheetsAt: job.sheetsAt } : {}),
-    version: job.sheetsAt ?? String(Math.max(0, ...orders.map((order) => order.updatedAt))),
+    version: job.sheetsAt ?? `${SHEET_LOOK}-${Math.max(0, ...orders.map((order) => order.updatedAt))}`,
   };
 }
 

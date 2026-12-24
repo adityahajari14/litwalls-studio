@@ -241,12 +241,13 @@ export function layoutSheet<T>(
 
       // Half the gap each, so a mark is plainly one row's or the other's; a gap
       // too thin to halve is shared.
-      const share = gapY >= MARK_REACH ? Math.floor(gapY / 2) : gapY;
+      const thin = gapY < MARK_REACH;
+      const half = Math.floor(gapY / 2);
       const row: SheetRow<T> = {
         spec,
         gapX,
-        above: index === 0 ? outer : share,
-        below: index === ordered.length - 1 ? outer : share,
+        above: index === 0 ? outer : thin ? gapY : half,
+        below: index === ordered.length - 1 ? outer : thin ? gapY : gapY - half,
         touching: gapY === 0,
         placed: entries.map((entry, col) => {
           const cell = {
@@ -439,18 +440,19 @@ export function labelDots(paper: PaperId, text: string, rect: Rect, scale = LABE
 /* -------------------------------------------------------------------- cut marks */
 
 /**
- * The cut marks for a sheet, as thin rectangles just outside each piece.
+ * The cut marks for a sheet, as thin rectangles just outside each piece, the
+ * same on both papers. `t` is their thickness: a small picture needs more.
  *
- * On the 12 × 18 paper they run along every print edge and out past it; where
- * rows touch, the line sits on the shared boundary, which the prints hide, and
- * shows only in the side margins and gutters. Posters get corner ticks only, so
- * a cut that is a hair wide never leaves a grey line along the white border.
+ * They run along every piece's edges and out past it. The lines down the sides
+ * are still there once the rows are cut apart, which is when they are needed.
+ * A part-filled row gets lines as wide as a full one. Where rows touch, the
+ * line sits on the shared boundary, which the prints hide, and shows only in
+ * the side margins and gutters.
  *
- * Marks stay in their own row's space: on a mixed sheet the row above or below
- * is cut in different places.
+ * Between rows of the same kind the side lines run straight through. Rows of
+ * different kinds are cut in different places, so there each keeps to its half.
  */
-export function cutMarks<T>(sheet: Sheet<T>): Rect[] {
-  const t = MARK_THICKNESS;
+export function cutMarks<T>(sheet: Sheet<T>, t = MARK_THICKNESS): Rect[] {
   const margin = paperMargin(sheet.paper);
   const { width } = PAPERS[sheet.paper].pixels;
   const marks = new Map<string, Rect>();
@@ -460,44 +462,34 @@ export function cutMarks<T>(sheet: Sheet<T>): Rect[] {
     }
   };
 
-  for (const row of sheet.rows) {
-    if (row.placed.length === 0 || PIECES[row.spec.piece].fullSheet) continue;
-    const up = Math.min(MARK_REACH, row.above);
-    const down = Math.min(MARK_REACH, row.below);
+  sheet.rows.forEach((row, index) => {
+    const { spec } = row;
+    if (row.placed.length === 0 || PIECES[spec.piece].fullSheet) return;
+    const before = sheet.rows[index - 1];
+    const after = sheet.rows[index + 1];
+    const reach = (space: number, other?: SheetRow<T>) =>
+      other?.spec.piece === spec.piece ? space : Math.min(MARK_REACH, space);
+    const up = reach(row.above, before);
+    const down = reach(row.below, after);
 
-    if (sheet.paper === "12x18") {
-      const first = row.placed[0].cell;
-      const last = row.placed[row.placed.length - 1].cell;
-      const x1 = Math.max(margin, first.x - MARK_REACH);
-      const x2 = Math.min(width - margin, last.x + last.width + MARK_REACH);
-
-      for (const { cell } of row.placed) {
-        for (const x of [cell.x - t, cell.x + cell.width]) {
-          add({ x, y: cell.y - up, width: t, height: cell.height + up + down });
-        }
-      }
-      const ys = row.touching
-        ? [first.y - 1, first.y + first.height - 1]
-        : [first.y - t, first.y + first.height];
-      for (const y of ys) add({ x: x1, y, width: x2 - x1, height: t });
-      continue;
-    }
+    const first = row.placed[0].cell;
+    const bottom = first.y + first.height;
+    const fullRow = spec.cols * spec.cell.width + (spec.cols - 1) * row.gapX;
+    const x1 = Math.max(margin, first.x - MARK_REACH);
+    const x2 = Math.min(width - margin, first.x + fullRow + MARK_REACH);
 
     for (const { cell } of row.placed) {
-      const right = cell.x + cell.width;
-      const bottom = cell.y + cell.height;
-      const x1 = Math.max(margin, cell.x - Math.min(MARK_REACH, row.gapX || MARK_REACH));
-      const x2 = Math.min(width - margin, right + Math.min(MARK_REACH, row.gapX || MARK_REACH));
-      for (const y of [cell.y - t, bottom]) {
-        add({ x: x1, y, width: cell.x - x1, height: t });
-        add({ x: right, y, width: x2 - right, height: t });
+      for (const x of [cell.x - t, cell.x + cell.width]) {
+        add({ x, y: cell.y - up, width: t, height: cell.height + up + down });
       }
-      for (const x of [cell.x - t, right]) {
-        add({ x, y: cell.y - up, width: t, height: up });
-        add({ x, y: bottom, width: t, height: down });
-      }
+      // On its own as well, for where the row it touches has no print.
+      add({ x: cell.x, y: cell.y - t, width: cell.width, height: t });
+      add({ x: cell.x, y: bottom, width: cell.width, height: t });
     }
-  }
+    const middle = Math.floor(t / 2);
+    add({ x: x1, y: first.y - (row.touching && before ? middle : t), width: x2 - x1, height: t });
+    add({ x: x1, y: bottom - (row.touching && after ? middle : 0), width: x2 - x1, height: t });
+  });
 
   return [...marks.values()];
 }

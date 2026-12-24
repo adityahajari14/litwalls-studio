@@ -219,12 +219,11 @@ function checkSheet(sheet: Sheet<Entry>, what: string) {
     const seen = cutMarks(sheet).filter((mark) => mark.width > 0);
     for (const { cell } of row.placed) {
       for (const x of [cell.x - 2, cell.x + cell.width]) {
-        // A neighbouring row that lines up carries the same cut.
+        // All the way down the piece: it has to survive cutting the rows apart.
         assert.ok(
           seen.some(
             (mark) =>
-              mark.x === x &&
-              (mark.y < cell.y || mark.y + mark.height > cell.y + cell.height || mark.height > cell.height - 1),
+              mark.x === x && mark.y <= cell.y && mark.y + mark.height >= cell.y + cell.height,
           ),
           `${what}: no mark for a side cut`,
         );
@@ -366,6 +365,7 @@ test("the note tells the printer how to print, and has order numbers only", () =
   assert.match(note, /1 sheet on 12 x 18 inch paper/);
   assert.match(note, /2 sheets on 13 x 19 inch paper/);
   assert.match(note, /at 100% \(actual size\), centred/);
+  assert.match(note, /1\. Cut the rows apart/);
   assert.match(note, /Row 1 \(A4\): {2}#1013/);
   assert.match(note, /Row 2 \(A4\): {2}#1014/);
   assert.match(note, /Mini Pocket 2\.5" x 3\.5"/);
@@ -686,8 +686,49 @@ test("an A4 is drawn whole, turned, with its white border and marks outside it",
   for (let x = cell.x; x < art.x - 8; x += 1) assert.ok(isWhite(at(x, middle)), "border not white");
   assert.ok(isMark(at(cell.x - 20, cell.y - 1)), "no mark beside the top cut");
   assert.ok(isMark(at(cell.x - 1, cell.y - 20)), "no mark above the left cut");
-  // Corner ticks only: nothing along the edge to be left on the poster.
-  assert.ok(isWhite(at(cell.x - 1, Math.round(middle))), "a line runs along the border");
+  // Beside the poster as well: once the rows are cut apart, that is all there is.
+  assert.ok(isMark(at(cell.x - 1, Math.round(middle))), "no line down the left side");
+  assert.ok(isMark(at(cell.x + cell.width, Math.round(middle))), "no line down the right side");
+});
+
+test("a line shows along every side of every print, in the file and in the preview", async () => {
+  const white = join(dir, "white.png");
+  await sharp({ create: { width: 300, height: 420, channels: 3, background: "#ffffff" } }).png().toFile(white);
+
+  const mixes: Partial<Record<PieceId, number>>[] = [
+    { A5: 3 },
+    { A3: 1 },
+    { A4: 1, A5: 1 },
+    { "A4-panel": 2 },
+    { mini: 16 },
+    { "retro-35x42": 10 },
+    { "retro-a6": 2, "retro-35x42": 3, mini: 3 },
+  ];
+  for (const mix of mixes) {
+    const [sheet] = planSheets(prints(mix));
+    const cells = sheetPieces(sheet).map(({ cell }) => cell);
+    for (const scale of [1, 0.2]) {
+      const { at } = await reader(await drawSheet(sheet, () => white, scale));
+      const dark = (x: number, y: number) => isMark(at(Math.round(x), Math.round(y)));
+      const what = `${JSON.stringify(mix)} at ${scale}`;
+      for (const cell of cells) {
+        const left = Math.round(cell.x * scale);
+        const right = Math.round((cell.x + cell.width) * scale);
+        const top = Math.round(cell.y * scale);
+        const bottom = Math.round((cell.y + cell.height) * scale);
+        const joined = (y: number) =>
+          cells.some((other) => other !== cell && other.x === cell.x && (other.y === y || other.y + other.height === y));
+        for (let part = 0.05; part < 1; part += 0.1) {
+          const x = left + (right - left) * part;
+          const y = top + (bottom - top) * part;
+          assert.ok(dark(left - 1, y), `${what}: no line on the left`);
+          assert.ok(dark(right, y), `${what}: no line on the right`);
+          assert.ok(joined(cell.y) || dark(x, top - 1), `${what}: no line above`);
+          assert.ok(joined(cell.y + cell.height) || dark(x, bottom), `${what}: no line below`);
+        }
+      }
+    }
+  }
 });
 
 test("a landscape A4 needs no turn, a landscape A5 does", async () => {
