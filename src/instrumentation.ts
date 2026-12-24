@@ -30,6 +30,15 @@ export async function register() {
    */
   sharp.concurrency(2);
 
+  // Two seconds: after Next's first look at the folders, before anyone clicks.
+  if (process.env.NODE_ENV === "development") {
+    setTimeout(() => {
+      import("@/lib/dev-routes")
+        .then((dev) => dev.relistRoutes())
+        .catch((cause) => console.warn("[dev] could not refresh the route list:", cause));
+    }, 2000);
+  }
+
   /**
    * Carry on filing to Drive whatever was cut off by the last shutdown.
    *
