@@ -132,6 +132,8 @@ export function jobState(
 
 export type SheetView = {
   paper: PaperId;
+  /** Its page in that paper's PDF, from 1. */
+  page: number;
   /** "2 × A4". */
   contents: string;
   orders: string[];
@@ -151,8 +153,10 @@ export type JobView = {
   orders: OrderView[];
   /** The planned sheets once it is ready, the real ones once they are made. */
   sheets: SheetView[];
-  /** When its sheets were made; the ZIP can be downloaded from then on. */
+  /** When its sheets were made. */
   sheetsAt?: string;
+  /** What can be downloaded then: a PDF for each paper size. */
+  pdfs: { paper: PaperId; pages: number; bytes: number }[];
   /** Changes whenever the pictures of its sheets may have. */
   version: string;
 };

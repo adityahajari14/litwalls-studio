@@ -7,7 +7,7 @@ import { Badge, Button, ButtonAnchor, Card } from "@/components/ui";
 import { PAPER_IDS, PAPERS } from "@/lib/orders/pieces";
 import type { JobState, JobView } from "@/lib/orders/view";
 
-export type JobAction = "retry" | "cancel" | "sheets" | "remove" | "skip";
+export type JobAction = "retry" | "cancel" | "sheets" | "remove" | "skip" | "delete";
 
 const LABEL: Record<JobState, string> = {
   queued: "In line",
@@ -41,7 +41,12 @@ function paperCount(job: JobView): string {
     .join(", ");
 }
 
-/** One print job: its orders, how far it is, its sheets and their ZIP. */
+/** "84 MB" */
+function fileSize(bytes: number): string {
+  return `${Math.max(1, Math.round(bytes / 1_000_000))} MB`;
+}
+
+/** One print job: its orders, how far it is, its sheets and their PDFs. */
 export function JobCard({
   job,
   acting,
@@ -56,6 +61,17 @@ export function JobCard({
   const idle = job.state === "attention" || job.state === "stopped" || job.state === "ready";
   const canEdit = idle && !job.sheetsAt;
   const nothingToPrint = job.state === "done" && !job.sheetsAt;
+
+  function askDelete() {
+    const name = `job ${String(job.number).padStart(4, "0")}`;
+    if (
+      confirm(
+        `Delete ${name}? Its sheets are deleted for good and its orders go back to New orders, to be prepared again.`,
+      )
+    ) {
+      onAction("delete");
+    }
+  }
 
   return (
     <Card className="p-4">
@@ -89,10 +105,21 @@ export function JobCard({
               {job.state === "stopped" ? "Continue" : "Retry"}
             </Button>
           ) : null}
-          {job.sheetsAt ? (
-            <ButtonAnchor variant="primary" size="sm" href={`/api/orders/jobs/${job.number}/zip`}>
-              Download ZIP
+          {job.pdfs.map(({ paper, pages, bytes }) => (
+            <ButtonAnchor
+              key={paper}
+              variant="primary"
+              size="sm"
+              href={`/api/orders/jobs/${job.number}/pdf/${paper}`}
+              title={`${plural(pages, "page")}, ${fileSize(bytes)}`}
+            >
+              Download {PAPERS[paper].label} PDF
             </ButtonAnchor>
+          ))}
+          {job.sheetsAt && (job.state === "done" || job.state === "attention") ? (
+            <Button variant="danger" size="sm" onClick={askDelete} disabled={acting}>
+              Delete job
+            </Button>
           ) : null}
           {!job.sheetsAt && job.state !== "making" && job.state !== "done" ? (
             <Button
@@ -133,6 +160,12 @@ export function JobCard({
         <p className="mt-2 text-xs text-warn-700">
           The sheets are made and can be downloaded. Some orders are not marked ready in Shopify yet;
           press Retry to finish that.
+        </p>
+      ) : null}
+      {job.sheetsAt && job.pdfs.length === 0 ? (
+        <p className="mt-2 text-xs text-ink-600">
+          These sheets are from before Studio made PDFs. To get a PDF, delete this job and start its
+          orders again.
         </p>
       ) : null}
       {canEdit && job.state === "attention" && !job.error ? (
@@ -209,7 +242,9 @@ function Sheets({ job }: { job: JobView }) {
               />
             </a>
             <p className="mt-1.5 font-medium text-ink-800">
-              {PAPERS[sheet.paper].label} · {sheet.contents}
+              {PAPERS[sheet.paper].label} · page {sheet.page}
+            </p>
+            <p>{sheet.contents}
             </p>
             <p>{sheet.orders.join(", ")}</p>
             {sheet.room ? <p className="text-warn-700">Room for {sheet.room}</p> : null}

@@ -28,7 +28,7 @@ function adminOrdersUrl(): string | undefined {
 }
 
 /** The sheets a prepared job would get if they were made now. */
-function plannedSheets(orders: StudioOrder[]): SheetView[] {
+function plannedSheets(orders: StudioOrder[]): Omit<SheetView, "page">[] {
   return planSheets(collectPrints(orders)).map((sheet) => {
     const room = roomLeft(sheet)
       .map(({ piece, count }) => `${count} × ${PIECES[piece].label}`)
@@ -40,6 +40,14 @@ function plannedSheets(orders: StudioOrder[]): SheetView[] {
       ...(room ? { room } : {}),
     };
   });
+}
+
+/** Which page of its paper's PDF each sheet is. */
+function numbered(sheets: Omit<SheetView, "page">[]): SheetView[] {
+  return sheets.map((sheet, index) => ({
+    ...sheet,
+    page: sheets.slice(0, index + 1).filter((other) => other.paper === sheet.paper).length,
+  }));
 }
 
 function viewJob(job: PrintJob, orders: StudioOrder[]): JobView {
@@ -59,9 +67,11 @@ function viewJob(job: PrintJob, orders: StudioOrder[]): JobView {
     prepared: items.filter((item) => item.status === "pooled" || item.status === "done").length,
     items: items.length,
     orders: orders.map((order) => viewOrder(order, isActive(order.id), adminOrdersUrl())),
-    sheets:
+    sheets: numbered(
       job.sheets?.map(({ paper, contents, orders: names }) => ({ paper, contents, orders: names })) ??
-      (state === "ready" ? plannedSheets(orders) : []),
+        (state === "ready" ? plannedSheets(orders) : []),
+    ),
+    pdfs: (job.pdfs ?? []).map(({ paper, pages, bytes }) => ({ paper, pages, bytes })),
     ...(job.sheetsAt ? { sheetsAt: job.sheetsAt } : {}),
     version: job.sheetsAt ?? `${SHEET_LOOK}-${Math.max(0, ...orders.map((order) => order.updatedAt))}`,
   };

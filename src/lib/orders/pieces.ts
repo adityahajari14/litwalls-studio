@@ -15,7 +15,8 @@ import type { SizeId } from "@/lib/print/types";
  *  - 12 × 18 paper prints 11.5″ × 17.5″. Retro and Mini Pocket prints go on it.
  *  - 13 × 19 paper prints 12.5″ × 18.5″. Every poster goes on it.
  *
- * The files Studio makes are the PRINTABLE area, not the paper.
+ * A sheet is drawn at the size of the PRINTABLE area. Its page in the PDF is the
+ * whole paper, with the sheet in the middle.
  *
  * Kept out of `photo-formats.ts` because the drift check compares every
  * paper size in that file with the storefront's.
@@ -27,18 +28,18 @@ export type Paper = {
   id: PaperId;
   /** "12 × 18" */
   label: string;
-  /** For the packing note, plain ASCII: "11.5 x 17.5 in". */
-  fileSize: string;
+  /** The paper itself: the size of a page in the PDF. */
+  inches: { width: number; height: number };
   /** The printable area at 300 dpi. */
   pixels: { width: number; height: number };
 };
 
 export const PAPERS: Record<PaperId, Paper> = {
-  "12x18": { id: "12x18", label: "12 × 18", fileSize: "11.5 x 17.5 in", pixels: SHEET_PIXELS },
+  "12x18": { id: "12x18", label: "12 × 18", inches: { width: 12, height: 18 }, pixels: SHEET_PIXELS },
   "13x19": {
     id: "13x19",
     label: "13 × 19",
-    fileSize: "12.5 x 18.5 in",
+    inches: { width: 13, height: 19 },
     pixels: { width: Math.round(12.5 * PRINT_DPI), height: Math.round(18.5 * PRINT_DPI) },
   },
 };

@@ -1,5 +1,7 @@
 import "server-only";
 
+import { existsSync } from "node:fs";
+import { rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import { driveConnected } from "@/lib/drive/auth";
@@ -16,6 +18,8 @@ import { downloadArtwork } from "@/lib/orders/download";
 import { numericId, orderItems, panelOf, printFilesFor } from "@/lib/orders/extract";
 import {
   listPrintJobs,
+  printJobFiles,
+  printJobPreviews,
   readPrintJob,
   updatePrintJob,
   withPrintJobs,
@@ -47,7 +51,6 @@ import {
   type StudioOrder,
 } from "@/lib/orders/types";
 import { ensureDir } from "@/lib/pipeline/paths";
-import { stat } from "node:fs/promises";
 
 /**
  * Checking for orders, and preparing them in jobs.
@@ -498,6 +501,58 @@ export async function cancelPrintJob(number: number): Promise<JobResult> {
     if (work?.running) state.cancelling = state.running;
     else await dissolve(number);
     return { ok: true, number };
+  });
+}
+
+/**
+ * Delete a job whose sheets are made: its PDFs go, and its orders go back to
+ * New orders to be prepared from the start, since their print files were cleared
+ * once they were on a sheet. What is on Drive and in Shopify stays.
+ */
+export async function deletePrintJob(number: number): Promise<JobResult> {
+  return withPrintJobs(async () => {
+    const job = await readPrintJob(number);
+    if (!job || job.cancelled) return refuse(NO_JOB);
+    if (!job.sheetsAt) return refuse("This job's sheets are not made yet. Cancel it instead.");
+    if (jobWork(number) || job.orderIds.some(isActive)) return refuse("Wait for the job to finish first.");
+
+    // Moved aside first: Windows refuses that while a PDF is open somewhere, and
+    // then nothing has been touched yet.
+    const files = printJobFiles(number);
+    const old = `${files}.deleted`;
+    await rm(old, { recursive: true, force: true });
+    try {
+      if (existsSync(files)) await rename(files, old);
+    } catch {
+      return refuse("One of this job's files is open in another program. Close it, then try again.");
+    }
+
+    // The orders before the job: stopped half way, the job is still there to delete.
+    for (const id of job.orderIds) {
+      const order = await readOrder(id);
+      if (order) await startOver(order);
+    }
+    await writePrintJob({ ...job, cancelled: true });
+    for (const folder of [old, printJobPreviews(number)]) {
+      await rm(folder, { recursive: true, force: true }).catch(() => undefined);
+    }
+    return { ok: true, number };
+  });
+}
+
+/** Forget that an order's prints were made, so its next job makes them again. */
+async function startOver(order: StudioOrder): Promise<void> {
+  await release({
+    ...order,
+    status: "waiting",
+    // Otherwise a catalogue poster would count as printed already.
+    markedInShopify: false,
+    items: order.items.map((item) =>
+      // One on a sheet from before jobs was not printed by this job.
+      item.prints?.length && !item.sheets?.length
+        ? { ...item, status: "waiting", error: undefined, warnings: [], prints: undefined }
+        : item,
+    ),
   });
 }
 

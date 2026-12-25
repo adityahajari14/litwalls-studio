@@ -12,7 +12,7 @@ import { WORKSPACE, writeJsonAtomic } from "@/lib/pipeline/paths";
  * One folder per job under workspace/print-jobs/<number>/:
  *
  *   job.json   which orders are in it, and its sheets once they are made
- *   files/     exactly what the ZIP holds: a folder per paper size and a note
+ *   files/     its PDFs, one per paper size
  *   previews/  a small picture of each sheet, for the screen
  *
  * The job says which orders are its own; an order does not know its job. The
@@ -24,23 +24,32 @@ export const PRINT_JOBS_DIR = join(WORKSPACE, "print-jobs");
 
 export type JobSheet = {
   paper: PaperId;
-  /** Inside `files/`: "13x19 paper/13x19-01.jpg". */
-  file: string;
   /** "2 × A4". */
   contents: string;
   /** Order numbers on it. */
   orders: string[];
 };
 
+/** One paper size's sheets, a page each, in the order the job lists them. */
+export type JobPdf = {
+  paper: PaperId;
+  /** Inside `files/`: "Litwalls job 0007 - 13x19.pdf". */
+  file: string;
+  pages: number;
+  bytes: number;
+};
+
 export type PrintJob = {
   number: number;
   createdAt: string;
   orderIds: string[];
-  /** Cancelled: its orders went back, and the number is never used again. */
+  /** Cancelled or deleted: its orders went back, and the number is never used again. */
   cancelled?: boolean;
   /** Set, together, once every sheet is made. */
   sheets?: JobSheet[];
   sheetsAt?: string;
+  /** Missing on a job made when its sheets were JPEGs in a ZIP. */
+  pdfs?: JobPdf[];
   /** What went wrong with the job itself, rather than with one of its orders. */
   error?: string;
 };
@@ -59,8 +68,12 @@ export function printJobFiles(number: number): string {
   return join(printJobDir(number), "files");
 }
 
+export function printJobPreviews(number: number): string {
+  return join(printJobDir(number), "previews");
+}
+
 export function sheetPreviewFile(number: number, index: number): string {
-  return join(printJobDir(number), "previews", `${index + 1}.jpg`);
+  return join(printJobPreviews(number), `${index + 1}.jpg`);
 }
 
 export async function readPrintJob(number: number): Promise<PrintJob | null> {

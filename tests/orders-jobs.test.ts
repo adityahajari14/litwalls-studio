@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
@@ -9,7 +9,7 @@ import sharp from "sharp";
 import type { ShopifyLine } from "../src/lib/orders/extract.ts";
 
 /**
- * A print job from start to ZIP, against a made-up Google Drive and store.
+ * A print job from start to PDF, against a made-up Google Drive and store.
  *
  * Unlike the store tests this never goes near the real workspace: the modules
  * are loaded after moving into an empty folder, and `fetch` answers from
@@ -24,9 +24,18 @@ let jobStore: typeof import("../src/lib/orders/job-store.ts");
 let snapshot: typeof import("../src/lib/orders/snapshot.ts");
 let sheets: typeof import("../src/lib/orders/sheets.ts");
 let extract: typeof import("../src/lib/orders/extract.ts");
-let zip: typeof import("../src/app/api/orders/jobs/[job]/zip/route.ts");
+let pdf: typeof import("../src/app/api/orders/jobs/[job]/pdf/[paper]/route.ts");
+const download = (job: number, paper: string) =>
+  pdf.GET(new Request("http://x"), { params: Promise.resolve({ job: String(job), paper }) });
 
-type DriveFile = { id: string; name: string; parents: string[]; mimeType: string; bytes?: Buffer };
+type DriveFile = {
+  id: string;
+  name: string;
+  parents: string[];
+  mimeType: string;
+  bytes?: Buffer;
+  shortcutDetails?: { targetId: string };
+};
 const drive: DriveFile[] = [];
 const photos = new Map<string, Buffer>();
 const realFetch = globalThis.fetch;
@@ -81,6 +90,7 @@ async function fakeFetch(input: string | URL | Request, init: RequestInit = {}):
         id: file.id,
         name: file.name,
         size: String(file.bytes?.length ?? 0),
+        shortcutDetails: file.shortcutDetails,
       })),
     });
   }
@@ -191,7 +201,7 @@ before(async () => {
   snapshot = await import("../src/lib/orders/snapshot.ts");
   sheets = await import("../src/lib/orders/sheets.ts");
   extract = await import("../src/lib/orders/extract.ts");
-  zip = await import("../src/app/api/orders/jobs/[job]/zip/route.ts");
+  pdf = await import("../src/app/api/orders/jobs/[job]/pdf/[paper]/route.ts");
   assert.ok(jobStore.PRINT_JOBS_DIR.startsWith(process.cwd()), "must not use the real workspace");
 
   globalThis.fetch = fakeFetch as typeof fetch;
@@ -225,7 +235,7 @@ beforeEach(() => {
   onPhoto = null;
 });
 
-test("three orders become one job, one set of sheets and one ZIP", async () => {
+test("three orders become one job, one set of sheets and a PDF per paper", async () => {
   const a = await addOrder("#1013", [catalogue("whole", "A4", 2), minis(5)]);
   const b = await addOrder("#1014", [custom("A4", "a4.jpg"), catalogue("whole", "A5", 2)]);
   const c = await addOrder("#1015", [catalogue("split", '13" × 19"')]);
@@ -252,11 +262,10 @@ test("three orders become one job, one set of sheets and one ZIP", async () => {
   const folder = drive.find((file) => file.name === "#1014")!;
   assert.equal(drive.filter((file) => file.parents.includes(folder.id)).length, 2);
 
-  // The preview is there before the sheets are, and there is no ZIP yet.
+  // The preview is there before the sheets are, and there is no PDF yet.
   const planned = await sheets.sheetPreview((await jobStore.readPrintJob(number))!, 0);
   assert.equal((await sharp(planned!).metadata()).width, 690);
-  const ctx = { params: Promise.resolve({ job: String(number) }) };
-  assert.equal((await zip.GET(new Request("http://x"), ctx)).status, 409);
+  assert.equal((await download(number, "13x19")).status, 409);
 
   const before = drive.length;
   assert.deepEqual(await jobs.requestSheets(number), { ok: true, number });
@@ -269,19 +278,25 @@ test("three orders become one job, one set of sheets and one ZIP", async () => {
   for (const id of [a, b, c]) assert.equal((await store.readOrder(id))!.status, "done");
 
   const files = jobStore.printJobFiles(number);
-  assert.deepEqual((await readdir(files)).sort(), ["12x18 paper", "13x19 paper", "Read me first.txt"]);
-  assert.equal((await readdir(join(files, "13x19 paper"))).length, 5);
-  assert.match(await readFile(join(files, "Read me first.txt"), "utf8"), /5 sheets on 13 x 19 inch paper/);
+  assert.deepEqual((await readdir(files)).sort(), ["Litwalls job 0001 - 12x18.pdf", "Litwalls job 0001 - 13x19.pdf"]);
+  assert.deepEqual(done.pdfs.map(({ paper, pages }) => [paper, pages]), [["12x18", 1], ["13x19", 5]]);
+  assert.deepEqual(done.sheets.map(({ paper, page }) => `${paper} ${page}`), [
+    "12x18 1", "13x19 1", "13x19 2", "13x19 3", "13x19 4", "13x19 5",
+  ]);
   // Printed, so the pool is empty again.
   const left = (await readdir("workspace/print-pool", { recursive: true })).filter((name) => /\.(png|jpg)$/.test(name));
   assert.deepEqual(left, []);
 
-  const response = await zip.GET(new Request("http://x"), ctx);
+  const response = await download(number, "13x19");
   assert.equal(response.status, 200);
-  assert.match(response.headers.get("content-disposition")!, /Litwalls job 0001\.zip/);
+  assert.match(response.headers.get("content-disposition")!, /Litwalls job 0001 - 13x19\.pdf/);
   const bytes = Buffer.from(await response.arrayBuffer());
-  assert.equal(bytes.readUInt32LE(0), 0x04034b50);
-  assert.equal(bytes.readUInt16LE(bytes.length - 12), 7, "six sheets and the note");
+  assert.equal(String(bytes.length), response.headers.get("content-length"));
+  const text = bytes.toString("latin1");
+  assert.equal(text.match(/\/MediaBox \[0 0 936 1368\]/g)!.length, 5);
+  // The 13 × 19 panels keep their own 3125 × 4625 pixels.
+  assert.equal(text.match(/\/Width 3125 \/Height 4625/g)!.length, 3);
+  assert.equal((await download(number, "../13x19")).status, 404);
 
   // A finished job is finished.
   assert.equal((await jobs.cancelPrintJob(number)).ok, false);
@@ -425,7 +440,7 @@ test("a job cut off by closing Studio says so and carries on", async () => {
   assert.equal((await view(500)).state, "ready");
 });
 
-test("when Shopify cannot be told, the ZIP is still there and Retry does not redraw", async () => {
+test("when Shopify cannot be told, the PDF is still there and Retry does not redraw", async () => {
   const id = await addOrder("#1080", [catalogue("old", '13" × 19"')]);
   const number = await started([id]);
   await idle(number);
@@ -442,8 +457,7 @@ test("when Shopify cannot be told, the ZIP is still there and Retry does not red
   const stuck = await view(number);
   assert.equal(stuck.state, "attention");
   assert.ok(stuck.sheetsAt);
-  const ctx = { params: Promise.resolve({ job: String(number) }) };
-  const response = await zip.GET(new Request("http://x"), ctx);
+  const response = await download(number, "13x19");
   assert.equal(response.status, 200);
   await response.body?.cancel();
 
@@ -452,6 +466,62 @@ test("when Shopify cannot be told, the ZIP is still there and Retry does not red
   const done = await view(number);
   assert.equal(done.state, "done");
   assert.equal(done.sheetsAt, stuck.sheetsAt);
+});
+
+test("a deleted job's orders can be printed again from the start", async () => {
+  const id = await addOrder("#1100", [catalogue("whole", "A4"), minis(5), custom("A4")]);
+  const number = await started([id]);
+  await idle(number);
+  assert.equal((await jobs.deletePrintJob(number)).ok, false, "a job without sheets is cancelled, not deleted");
+  assert.ok((await jobs.skipItem(number, id, (await store.readOrder(id))!.items[2].lineId)).ok);
+  await idle(number);
+  assert.ok((await jobs.requestSheets(number)).ok);
+  await idle(number);
+  assert.equal((await store.readOrder(id))!.markedInShopify, true);
+  const onDrive = drive.length;
+
+  assert.deepEqual(await jobs.deletePrintJob(number), { ok: true, number });
+  assert.ok(!existsSync(jobStore.printJobFiles(number)));
+  assert.ok(!existsSync(jobStore.printJobPreviews(number)));
+  assert.equal((await download(number, "13x19")).status, 404);
+  const now = await snapshot.ordersSnapshot();
+  assert.ok(!now.jobs.some((job) => job.number === number));
+  assert.ok(now.newOrders.some((order) => order.id === id));
+  // The item that was left out is a problem again; the rest start over.
+  assert.deepEqual((await store.readOrder(id))!.items.map((item) => item.status), ["waiting", "waiting", "failed"]);
+  assert.equal((await jobs.deletePrintJob(number)).ok, false);
+
+  const again = await started([id]);
+  assert.equal(again, number + 1);
+  await idle(again);
+  assert.ok((await jobs.skipItem(again, id, (await store.readOrder(id))!.items[2].lineId)).ok);
+  await idle(again);
+  assert.ok((await jobs.requestSheets(again)).ok);
+  await idle(again);
+  const done = await view(again);
+  assert.equal(done.state, "done");
+  assert.deepEqual(done.pdfs.map(({ paper, pages }) => [paper, pages]), [["12x18", 1], ["13x19", 1]]);
+  assert.deepEqual(drive.slice(onDrive).map((file) => file.name), [], "nothing is uploaded twice");
+});
+
+test("a job from before PDFs has none to download, and can be deleted", async () => {
+  const id = await addOrder("#1110", [catalogue("whole", "A4")], { status: "done", markedInShopify: true });
+  const order = (await store.readOrder(id))!;
+  Object.assign(order.items[0], { status: "done", prints: [{ index: 0, piece: "A4", file: "A4/x.png", copies: 1, sheeted: 1 }] });
+  await store.writeOrder(order);
+  await jobStore.withPrintJobs(() =>
+    jobStore.writePrintJob({
+      number: 600,
+      createdAt: new Date().toISOString(),
+      orderIds: [id],
+      sheets: [{ paper: "13x19", contents: "1 × A4", orders: ["#1110"] }],
+      sheetsAt: new Date().toISOString(),
+    }),
+  );
+  assert.deepEqual((await view(600)).pdfs, []);
+  assert.equal((await download(600, "13x19")).status, 404);
+  assert.ok((await jobs.deletePrintJob(600)).ok);
+  assert.equal((await store.readOrder(id))!.items[0].status, "waiting");
 });
 
 test("an order Shopify already has as ready only gets its shortcuts, and no sheet", async () => {

@@ -12,7 +12,8 @@ export const dynamic = "force-dynamic";
  *
  * Studio does not watch Shopify. "Check new orders" looks once; the orders
  * chosen for a job are then prepared together, put on 12 × 18 and 13 × 19
- * sheets together, and downloaded as one ZIP for the print provider.
+ * sheets together, and downloaded as a PDF per paper size for the print
+ * provider.
  */
 export default async function OrdersPage() {
   return (

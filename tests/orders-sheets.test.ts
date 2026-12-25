@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
+import { inflateSync } from "node:zlib";
 import sharp from "sharp";
 
 import { orderItems, type ShopifyLine, type ShopifyOrder } from "../src/lib/orders/extract.ts";
@@ -35,7 +37,8 @@ import {
   type Rect,
   type Sheet,
 } from "../src/lib/orders/sheet-layout.ts";
-import { printNote, sheetFiles } from "../src/lib/orders/sheets.ts";
+import { createPdf, readPng } from "../src/lib/orders/pdf.ts";
+import { pageTitle, pdfFile } from "../src/lib/orders/sheets.ts";
 import { itemFolderName } from "../src/lib/orders/process.ts";
 import type { StudioOrder } from "../src/lib/orders/types.ts";
 
@@ -330,7 +333,7 @@ test("a label is drawn from the characters the dot font has", () => {
   assert.ok(labelSize("#1012 2/3").length > labelSize("#1012").length);
 });
 
-/* --------------------------------------------------------- names and the note */
+/* --------------------------------------------------------- names and the PDF */
 
 const entry = (piece: PieceId, orderName: string, over: object = {}) => ({
   piece,
@@ -342,33 +345,89 @@ const entry = (piece: PieceId, orderName: string, over: object = {}) => ({
   ...over,
 });
 
-test("sheet files are numbered per paper, and a 13 × 19 is named for its order", () => {
+test("a PDF is named for its job and paper, and its page list says whose sheet each is", () => {
+  assert.equal(pdfFile(7, "13x19"), "Litwalls job 0007 - 13x19.pdf");
   const sheets = planSheets([
     entry("mini", "#1012"),
     entry("A4", "#1013"),
+    entry("A4", "#1014"),
     entry("13x19-panel", "#1009", { panel: 2 }),
+    entry("13x19", "#1010"),
   ]);
-  assert.deepEqual(sheetFiles(sheets), [
-    "12x18 paper/12x18-01.jpg",
-    "13x19 paper/13x19-01.jpg",
-    "13x19 paper/13x19-02 - #1009 - Ferrari F1 #37 (panel 2 of 3).jpg",
+  assert.deepEqual(sheets.map(pageTitle), [
+    "#1012 - 1 × Mini Pocket 2.5″ × 3.5″",
+    "#1013, #1014 - 2 × A4",
+    "#1010 - Ferrari F1 #37",
+    "#1009 - Ferrari F1 #37 (panel 2 of 3)",
   ]);
 });
 
-test("the note tells the printer how to print, and has order numbers only", () => {
-  const note = printNote(
-    7,
-    planSheets([entry("mini", "#1012"), entry("A4", "#1013"), entry("A4", "#1014"), entry("A3", "#1014")]),
-    new Date("2026-12-24T10:00:00Z"),
-  );
-  assert.match(note, /print job 0007 - 24 Dec 2026/);
-  assert.match(note, /1 sheet on 12 x 18 inch paper/);
-  assert.match(note, /2 sheets on 13 x 19 inch paper/);
-  assert.match(note, /at 100% \(actual size\), centred/);
-  assert.match(note, /1\. Cut the rows apart/);
-  assert.match(note, /Row 1 \(A4\): {2}#1013/);
-  assert.match(note, /Row 2 \(A4\): {2}#1014/);
-  assert.match(note, /Mini Pocket 2\.5" x 3\.5"/);
+/** Object `id` of a PDF, found the way a reader does: through the table at its end. */
+function pdfObject(pdf: Buffer, id: number): Buffer {
+  const start = Number(pdf.toString("latin1").match(/startxref\n(\d+)\n%%EOF\n$/)![1]);
+  const table = pdf.toString("latin1", start).split("\n");
+  assert.equal(table[0], "xref");
+  const at = Number(table[2 + id].slice(0, 10));
+  assert.ok(pdf.toString("latin1", at, at + 20).startsWith(`${id} 0 obj\n`), `object ${id} is not where the table says`);
+  return pdf.subarray(at, pdf.indexOf("endobj", at));
+}
+
+test("a PDF page is the whole paper, with the sheet's exact pixels in the middle", async () => {
+  // Noise, so any loss at all would show.
+  const noise = randomBytes(250 * 370 * 3);
+  const png = await sharp(noise, { raw: { width: 250, height: 370, channels: 3 } }).png().toBuffer();
+  const path = join(dir, "page.pdf");
+  const writer = await createPdf(path, "Test");
+  for (const paper of ["13x19", "12x18"] as const) {
+    const { inches, pixels } = PAPERS[paper];
+    await writer.add({
+      png,
+      page: inches,
+      image: { width: pixels.width / 300, height: pixels.height / 300 },
+      title: "#1009 – “é” ″",
+    });
+  }
+  const size = await writer.finish();
+  const pdf = await readFile(path);
+  assert.equal(pdf.length, size);
+
+  const text = pdf.toString("latin1");
+  assert.match(text, /^%PDF-1\.7\n/);
+  // 13 × 19 in and 12 × 18 in, in points, and a quarter inch of white all round.
+  assert.match(text, /\/MediaBox \[0 0 936 1368\]/);
+  assert.match(text, /\/MediaBox \[0 0 864 1296\]/);
+  assert.match(text, /q 900 0 0 1332 18 18 cm/);
+  assert.match(text, /q 828 0 0 1260 18 18 cm/);
+  assert.match(text, /\/PrintScaling \/None/);
+  assert.doesNotMatch(text, /DCTDecode/);
+
+  const count = Number(text.match(/xref\n0 (\d+)/)![1]);
+  for (let id = 1; id < count; id += 1) pdfObject(pdf, id);
+
+  // The picture as a reader unpacks it: rows of a filter byte and pixels.
+  const image = pdfObject(pdf, 6);
+  assert.match(image.toString("latin1", 0, 400), /\/Width 250 \/Height 370 .*\/Predictor 15/);
+  const from = image.indexOf("stream\n") + 7;
+  const length = Number(image.toString("latin1", 0, from).match(/\/Length (\d+)/)![1]);
+  const rows = inflateSync(image.subarray(from, from + length));
+  assert.equal(rows.length, 370 * (1 + 250 * 3));
+  assert.deepEqual(Buffer.concat(readPng(png).data), image.subarray(from, from + length));
+});
+
+test("a finished sheet is a lossless picture a PDF can hold as it is", async () => {
+  const file = join(dir, "noise.png");
+  const { width, height } = PIECES["A5-panel"].art;
+  const noise = randomBytes(width * height * 3);
+  await sharp(noise, { raw: { width, height, channels: 3 } }).png({ compressionLevel: 1 }).toFile(file);
+  const [sheet] = planSheets(prints({ "A5-panel": 1 }));
+  const png = await drawSheet(sheet, () => file);
+  assert.deepEqual([readPng(png).width, readPng(png).height], [3750, 5550]);
+  const { art } = sheetPieces(sheet)[0];
+  const back = await sharp(png)
+    .extract({ left: art.x, top: art.y, width: art.width, height: art.height })
+    .raw()
+    .toBuffer();
+  assert.ok(back.equals(noise), "a pixel changed on the way to the sheet");
 });
 
 /* ------------------------------------------------------------- order → pool */

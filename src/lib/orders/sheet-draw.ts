@@ -2,7 +2,6 @@ import "server-only";
 
 import sharp from "sharp";
 
-import { PRINT_JPEG } from "@/lib/image/print-output";
 import { PRINT_DPI } from "@/lib/orders/photo-formats";
 import { PAPERS, PIECES } from "@/lib/orders/pieces";
 import {
@@ -35,12 +34,6 @@ export const SHEET_LOOK = 4;
 const MARK_COLOUR = "#6b6b6b";
 const LABEL_COLOUR = "#000000";
 const WHITE = { r: 255, g: 255, b: 255 };
-
-/**
- * The same quality as every other print file, without mozjpeg: on a whole sheet
- * it takes ten times as long (3.5 s against 0.3) to save 4% of the file.
- */
-const SHEET_JPEG = { ...PRINT_JPEG, mozjpeg: false };
 
 export type SheetPrint = {
   /** What is printed beside the piece: "#1012", or "#1012 2/3" for a split panel. */
@@ -117,8 +110,9 @@ async function fitted(file: string, box: { width: number; height: number }) {
 }
 
 /**
- * The sheet as a JPEG. `fileOf` gives each piece's image; `scale` draws a small
- * version for the screen, from the very same layout.
+ * The sheet at full size, as a PNG: nothing is lost between the print files and
+ * the paper. `fileOf` gives each piece's image; `scale` draws a small JPEG for
+ * the screen instead, from the very same layout.
  */
 export async function drawSheet<T extends SheetPrint>(
   sheet: Sheet<T>,
@@ -139,7 +133,7 @@ export async function drawSheet<T extends SheetPrint>(
     const { data, raw } = await fitted(file, { width: short, height: long });
     return sharp(data, { raw })
       .withMetadata({ density: Math.round(short / (width / PRINT_DPI)) })
-      .jpeg(SHEET_JPEG)
+      .png()
       .toBuffer();
   }
 
@@ -161,11 +155,11 @@ export async function drawSheet<T extends SheetPrint>(
     }),
   );
 
-  return sharp({
+  const drawn = sharp({
     create: { width: at(width), height: at(height), channels: 3, background: WHITE },
   })
     .composite([{ input: Buffer.from(sheetOverlay(sheet, scale)), left: 0, top: 0 }, ...layers.flat()])
-    .withMetadata({ density: Math.round(PRINT_DPI * scale) })
-    .jpeg(scale === 1 ? SHEET_JPEG : { quality: 80 })
-    .toBuffer();
+    .removeAlpha()
+    .withMetadata({ density: Math.round(PRINT_DPI * scale) });
+  return (scale === 1 ? drawn.png() : drawn.jpeg({ quality: 80 })).toBuffer();
 }

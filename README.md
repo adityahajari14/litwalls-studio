@@ -119,7 +119,9 @@ and press **Start job**. Everything after that happens per job:
    upscaler is the slow part, about a minute a photo). A second job waits its turn.
    When every order is ready, **Preview** shows the sheets and **Make sheets** makes
    them. Sheets never mix jobs.
-3. **Finished jobs**: **Download ZIP**, as often as needed.
+3. **Finished jobs**: a **Download PDF** button for each paper size, as often as needed.
+   **Delete job** throws the sheets away and sends the orders back to New orders, to be
+   prepared from the start.
 
 Cancelling a job sends its orders back to New orders and keeps the files already
 made. A failed order holds its job up until you press **Retry**, take it out of the
@@ -153,10 +155,11 @@ Orders finished before jobs existed are under **Earlier orders**.
 
 ### Sheets
 
-Two papers. The files are half an inch smaller each way, and are to be printed at
-100%, centred, never "fit to page".
+Two papers, a PDF for each. A page is the whole paper, a sheet to a page, with the
+printable area in the middle and 0.25 in of white all round. Print at 100% (actual
+size), never "fit to page".
 
-| Paper | File | Holds |
+| Paper (page) | Printable area | Holds |
 |---|---|---|
 | 12 × 18 | 11.5 × 17.5 in | Retro and Mini Pocket prints: 18 mini, 12 retro 3.5 × 4.2 or 4 retro A6 |
 | 13 × 19 | 12.5 × 18.5 in | Posters: 4 A5, 2 A4, 1 A3 or one 13 × 19 |
@@ -175,10 +178,14 @@ Two papers. The files are half an inch smaller each way, and are to be printed a
 - **Safe margin**, 12 × 18 only: nothing (print, cut mark or number) goes closer than
   0.2 in to the file's edge. Set `ORDERS_SHEET_MARGIN_IN` to change it.
 - The order number (`#1012`) is printed outside the cut line; split panels add
-  `1/3` to `3/3`. A 13 × 19 has no room for it, so it is in the file name.
-- The ZIP has a folder per paper and `Read me first.txt`: how to print, how many
-  sheets, and which orders are in each row. It holds order numbers only. New sheets
-  are not uploaded to Drive; each order's own print files still are.
+  `1/3` to `3/3`. A 13 × 19 has no room for it, so it is in the PDF's page list.
+- **Quality.** Sheets go into the PDF lossless (`src/lib/orders/pdf.ts`), at 300 dpi;
+  a full 13 × 19 poster keeps its own pixels. Expect roughly 10 MB a page.
+- **Colour.** The PDF is RGB with the sRGB profile embedded, not CMYK. The print
+  provider's Xerox Versant 4100 has a Fiery print server, which converts to its own
+  inks. Ask them to turn on "Use RGB embedded profile" there.
+- The PDF's page list (bookmarks) names the orders on each page. New sheets are not
+  uploaded to Drive; each order's own print files still are.
 - Jobs are kept in `workspace/print-jobs/<number>/`.
 - The paper size and borders of retro and mini prints mirror the storefront
   (`npm run check:drift`).
@@ -190,7 +197,7 @@ Two papers. The files are half an inch smaller each way, and are to be printed a
   Shopify. Customer names, addresses and contact details are never fetched.
 - **Find order number** searches new orders, jobs and earlier orders at once.
 - Tests: `tests/orders-*.test.ts` cover the line parsing, crop notes, image
-  framing, sheet layout, and a job from start to ZIP with a stand-in for Drive.
+  framing, sheet layout, and a job from start to PDF with a stand-in for Drive.
 
 ## Notes
 

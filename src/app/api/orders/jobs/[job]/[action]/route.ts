@@ -1,6 +1,7 @@
 import {
   addToPrintJob,
   cancelPrintJob,
+  deletePrintJob,
   removeFromPrintJob,
   requestSheets,
   resumePrintJob,
@@ -20,6 +21,7 @@ const isOrderId = (value: unknown): value is string =>
  *   retry                        try again, or carry on after a restart
  *   cancel                       close it and send its orders back
  *   sheets                       make its sheets
+ *   delete                       throw its sheets away and send its orders back
  *
  * Returns at once; the work goes on in the background and shows on the screen.
  */
@@ -59,6 +61,9 @@ export async function POST(
       break;
     case "cancel":
       result = await cancelPrintJob(number);
+      break;
+    case "delete":
+      result = await deletePrintJob(number);
       break;
     case "sheets":
       result = await requestSheets(number);

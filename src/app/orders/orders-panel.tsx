@@ -14,7 +14,7 @@ const BUSY = new Set<JobView["state"]>(["queued", "preparing", "stopping", "maki
 
 /**
  * The Orders screen: choose new orders, start them as a job, and follow each
- * job to its sheets and its ZIP.
+ * job to its sheets and its PDFs.
  *
  * Nothing here runs by itself. "Check new orders" only reads Shopify; a job
  * starts, and its sheets are made, when someone presses the button.
@@ -119,8 +119,15 @@ export function OrdersPanel({ initial }: { initial: OrdersPayload }) {
     setPicked(next);
   }
 
-  const onJob = (job: JobView) => (action: JobAction, body: Record<string, string> = {}) =>
-    void send(`/api/orders/jobs/${job.number}/${action}`, body, job.number);
+  const onJob = (job: JobView) => async (action: JobAction, body: Record<string, string> = {}) => {
+    const ok = await send(`/api/orders/jobs/${job.number}/${action}`, body, job.number);
+    if (ok && action === "delete") {
+      setNotice({
+        tone: "ok",
+        text: `Job ${String(job.number).padStart(4, "0")} deleted. Its orders are back in New orders.`,
+      });
+    }
+  };
 
   return (
     <div className="space-y-8">
