@@ -332,11 +332,12 @@ export function planSheets<T extends { piece: PieceId }>(entries: T[]): Sheet<T>
 
 /**
  * What a sheet still has space for, one kind at a time ("1 more A4, or 2 more
- * A5"). Split panels are left out: they come three at a time.
+ * A5"). Split panels are left out: they come three at a time. So are posters
+ * with no border, which fit wherever the same size with one does.
  */
 export function roomLeft<T>(sheet: Sheet<T>): { piece: PieceId; count: number }[] {
   const kinds = (Object.keys(PIECES) as PieceId[]).filter(
-    (id) => PIECES[id].paper === sheet.paper && !id.endsWith("-panel"),
+    (id) => PIECES[id].paper === sheet.paper && !/-(panel|borderless)$/.test(id),
   );
   return kinds.flatMap((piece) => {
     const spec = rowSpec(piece);

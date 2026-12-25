@@ -16,6 +16,8 @@ export type ItemView = {
   sizeLabel: string;
   quantity: number;
   gift: boolean;
+  /** Sold without its white border. */
+  borderless: boolean;
   note?: string;
   photoCount: number;
   status: ItemStatus;
@@ -76,6 +78,7 @@ export function viewOrder(
       sizeLabel: item.sizeLabel,
       quantity: item.quantity,
       gift: item.gift,
+      borderless: item.borderless ?? false,
       ...(item.note ? { note: item.note } : {}),
       photoCount: item.photos.length,
       status: stopped && item.status === "processing" ? "waiting" : item.status,

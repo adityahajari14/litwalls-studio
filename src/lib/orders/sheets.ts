@@ -68,13 +68,16 @@ export function pdfFile(jobNumber: number, paper: PaperId): string {
 
 /**
  * A sheet's name in the PDF's page list. A 13 × 19 poster has no room for its
- * order number, so this is where it says whose it is.
+ * order number, so this is where it says whose it is, and that one sold without
+ * a border still has to be trimmed: the paper's own edge is white.
  */
 export function pageTitle(sheet: Sheet<PrintEntry>): string {
   const [first] = sheetPieces(sheet);
   if (!PIECES[first.piece].fullSheet) return `${sheetOrders(sheet).join(", ")} - ${sheetContents(sheet)}`;
   const { orderName, title, panel } = first.entry;
-  return `${orderName} - ${title.replace(/\s*\|.*$/, "")}${panel ? ` (panel ${panel} of 3)` : ""}`;
+  return `${orderName} - ${title.replace(/\s*\|.*$/, "")}${panel ? ` (panel ${panel} of 3)` : ""}${
+    first.piece.endsWith("-borderless") ? " (no border: trim to the picture)" : ""
+  }`;
 }
 
 /** Draw every sheet, a page each, into one PDF per paper size. */

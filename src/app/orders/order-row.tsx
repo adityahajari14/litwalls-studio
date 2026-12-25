@@ -131,6 +131,7 @@ function ItemRow({
             {item.quantity > 1 ? ` · ×${item.quantity}` : ""}
             {item.kind === "catalogue" ? "" : ` · ${plural(item.photoCount, "photo")}`}
           </span>
+          {item.borderless ? <Badge className="ml-2">No border</Badge> : null}
           {item.gift ? <Badge className="ml-2">Free gift</Badge> : null}
         </div>
         <div className="flex items-center gap-3">

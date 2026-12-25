@@ -304,6 +304,31 @@ test("three orders become one job, one set of sheets and a PDF per paper", async
   assert.equal((await jobs.createPrintJob([a])).ok, false);
 });
 
+test("No border goes from the order line to the sheet and the PDF's page list", async () => {
+  const noBorder = { key: "Border", value: "No border" };
+  const plain = custom("A4", "a4.jpg");
+  const id = await addOrder("#1016", [
+    { ...plain, customAttributes: [...plain.customAttributes!, noBorder] },
+    { ...catalogue("whole", "A4"), customAttributes: [{ key: "Border", value: "White border" }] },
+    { ...catalogue("old", '13" × 19"'), customAttributes: [noBorder] },
+  ]);
+  const number = await started([id]);
+  await idle(number);
+
+  const ready = await view(number);
+  assert.equal(ready.state, "ready", JSON.stringify(ready.orders[0].items));
+  assert.deepEqual(ready.orders[0].items.map((item) => item.borderless), [true, false, true]);
+  assert.deepEqual(ready.sheets.map((sheet) => sheet.contents).sort(), [
+    '1 × 13" × 19" no border',
+    "1 × A4, 1 × A4 no border",
+  ]);
+
+  assert.deepEqual(await jobs.requestSheets(number), { ok: true, number });
+  await idle(number);
+  assert.equal((await view(number)).state, "done");
+  await jobs.deletePrintJob(number);
+});
+
 test("two quick presses cannot put an order in two jobs", async () => {
   const id = await addOrder("#1020", [catalogue("whole", "A4")]);
   const results = await Promise.all([jobs.createPrintJob([id]), jobs.createPrintJob([id])]);

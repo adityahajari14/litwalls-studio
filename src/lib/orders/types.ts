@@ -90,6 +90,8 @@ export type OrderItem = {
   /** As Shopify names it, for display: "A4". */
   sizeLabel: string;
   quantity: number;
+  /** A single poster the customer asked for without its white border. */
+  borderless?: boolean;
   /** The free-gift pack rather than something the customer paid for. */
   gift: boolean;
   /** What the customer wrote in the order note box, if anything. */

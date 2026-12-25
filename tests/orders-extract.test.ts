@@ -77,6 +77,26 @@ test("a poster line becomes one waiting item at the size bought", () => {
   assert.deepEqual(item.photos, [{ index: 0, url: CDN }]);
 });
 
+test("only a single poster marked No border loses its border", () => {
+  const border = (value: string) => ({ key: "Border", value });
+  const art = { key: "Artwork", value: CDN };
+  const [plain, framed, old, split, catalogue] = orderItems(
+    order([
+      line({ customAttributes: [art, border("No border")] }),
+      line({ customAttributes: [art, border("White border")] }),
+      line({}),
+      line({ handle: "custom-split-poster", customAttributes: [art, border("No border")] }),
+      line({ handle: "ferrari", customAttributes: [border("No border")] }),
+    ]),
+  );
+  assert.equal(plain.borderless, true);
+  assert.equal(framed.borderless, undefined);
+  assert.equal(old.borderless, undefined);
+  assert.equal(split.borderless, undefined);
+  assert.equal(catalogue.borderless, true);
+  assert.equal(itemFolderName(plain, new Set()), "Custom Poster - A4 (no border)");
+});
+
 test("a split poster is its own kind", () => {
   const [item] = orderItems(
     order([line({ handle: "custom-split-poster", title: "Custom Split Poster", size: "A4" })]),

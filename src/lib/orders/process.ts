@@ -740,7 +740,7 @@ export function initialStatus(items: OrderItem[]): OrderStatus {
 export function itemFolderName(item: OrderItem, taken: Set<string>): string {
   const base = safeFolderName(
     `${item.title} - ${item.sizeLabel || "no size"}${item.quantity > 1 ? ` x${item.quantity}` : ""}${
-      item.gift ? " (free gift)" : ""
+      item.borderless ? " (no border)" : item.gift ? " (free gift)" : ""
     }`,
   );
   let name = base;
@@ -912,7 +912,8 @@ async function addPoster(
   path: string,
   panel: number | null,
 ): Promise<PoolPrint> {
-  const piece = posterPieceId(item.sizeId!, panel !== null);
+  const form = panel !== null ? "panel" : item.borderless ? "borderless" : "bordered";
+  const piece = posterPieceId(item.sizeId!, form);
   const relative = poolRelativePath(piece, order.id, position, panel ?? 0);
   const { warnings } = await poolPoster(path, relative, piece);
   for (const warning of warnings) {

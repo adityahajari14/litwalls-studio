@@ -172,6 +172,10 @@ size), never "fit to page".
   border. The sizes are in `src/lib/orders/pieces.ts`. Split-poster panels in A4
   and A3 have no border: their marks are at the edge of the artwork. A 13 × 19
   fills its file, so the paper's own 0.25 in edge is its border and it is not cut.
+- **No border.** When a customer picks "No border" on a single poster (the line
+  property `Border: No border`), its cut marks sit at the edge of the artwork, as for
+  a split panel. A 13 × 19 has no room for marks: trim it by hand to the picture,
+  12.5 × 18.5 in. The PDF's page list says so, and the Orders screen shows a badge.
 - **Cut marks** are thin grey lines along every edge of a print, the same on both
   papers. Cut the rows apart first, then the pieces out of each row. Where rows
   touch, one cut does both and the line shows only at the sides and between prints.

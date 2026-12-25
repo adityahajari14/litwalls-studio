@@ -4,11 +4,10 @@ import { copyFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import sharp from "sharp";
 
-import { PIECES, type PosterPieceId } from "@/lib/orders/pieces";
+import { PIECES, posterSizeId, type PosterPieceId } from "@/lib/orders/pieces";
 import { poolAbsolutePath, thumbPath } from "@/lib/orders/pool-store";
 import { ensureDir } from "@/lib/pipeline/paths";
 import { targetPixels } from "@/lib/print/sizes";
-import type { SizeId } from "@/lib/print/types";
 
 /**
  * Putting a finished print file into the pool, checked against the size it is
@@ -33,7 +32,7 @@ export async function poolPoster(
   relative: string,
   piece: PosterPieceId,
 ): Promise<{ warnings: string[] }> {
-  const sizeId = piece.replace(/-panel$/, "") as SizeId;
+  const sizeId = posterSizeId(piece);
   const target = poolAbsolutePath(relative);
   await ensureDir(dirname(target));
 

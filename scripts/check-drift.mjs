@@ -99,6 +99,18 @@ const MIRRORS = [
     },
   },
   {
+    // What the storefront writes on an order line when a customer picks a
+    // border. If Studio looked for other words, every "No border" poster would
+    // quietly be printed with one.
+    what: "border choice",
+    theirs: new URL("src/lib/poster-border.ts", STOREFRONT),
+    ours: new URL("src/lib/orders/extract.ts", ROOT),
+    extract(source) {
+      const found = [...source.matchAll(/\b(BORDER_ATTRIBUTE|NO_BORDER)\s*=\s*"([^"]+)"/g)];
+      return found.length === 2 ? found.map((match) => `${match[1]}=${match[2]}`).sort() : [];
+    },
+  },
+  {
     what: "Admin API version",
     theirs: new URL("src/lib/shopify/env.ts", STOREFRONT),
     ours: new URL("src/lib/shopify/env.ts", ROOT),

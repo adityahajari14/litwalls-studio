@@ -43,6 +43,22 @@ const CROP = "Crop";
 const NOTE = "Note";
 const GIFT = "_gift";
 
+/**
+ * The storefront's border choice on a single poster, mirrored from its
+ * `src/lib/poster-border.ts` (see `scripts/check-drift.mjs`). Only "No border"
+ * changes anything: an order from before the choice says nothing, and those
+ * were all printed with one.
+ */
+export const BORDER_ATTRIBUTE = "Border";
+export const NO_BORDER = "No border";
+
+function wantsNoBorder(line: ShopifyLine): boolean {
+  return line.customAttributes.some(
+    ({ key, value }) =>
+      key === BORDER_ATTRIBUTE && value?.trim().toLowerCase() === NO_BORDER.toLowerCase(),
+  );
+}
+
 /** "Artwork" → 0, "Artwork 3" → 2, anything else → null. */
 export function photoIndex(key: string, name: string): number | null {
   if (key === name) return 0;
@@ -115,6 +131,7 @@ function catalogueItem(line: ShopifyLine): OrderItem {
     sizeId: size.id,
     sizeLabel: size.label,
     quantity: Math.max(1, line.quantity),
+    ...(wantsNoBorder(line) ? { borderless: true } : {}),
     gift: false,
     photos: [],
     status: error ? "failed" : "waiting",
@@ -206,6 +223,7 @@ export function orderItems(order: ShopifyOrder): OrderItem[] {
       ...(set ? { format: format ?? null, expectedPhotos: expectedPhotos ?? null } : {}),
       sizeLabel: size.label,
       quantity: Math.max(1, line.quantity),
+      ...(kind === "poster" && wantsNoBorder(line) ? { borderless: true } : {}),
       gift,
       ...(note ? { note } : {}),
       photos: ordered,

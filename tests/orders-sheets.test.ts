@@ -113,9 +113,11 @@ test("posters keep their full artwork, with the white border outside it", () => 
     assert.ok(Math.abs(mm(piece.border) - border) < 0.1, `${id} border`);
     // Matches the 13 × 19, whose border is 2% of its artwork.
     assert.ok(Math.abs(piece.border / piece.art.width - 0.02) < 0.0015, `${id} proportion`);
-    // Split panels are sold without a border.
-    assert.equal(PIECES[`${id}-panel`].border, 0);
-    assert.deepEqual(PIECES[`${id}-panel`].art, piece.art);
+    // Split panels are sold without a border, and so is a poster on request.
+    for (const form of ["panel", "borderless"] as const) {
+      assert.equal(PIECES[`${id}-${form}`].border, 0);
+      assert.deepEqual(PIECES[`${id}-${form}`].art, piece.art);
+    }
   }
   assert.deepEqual(PIECES["13x19"].art, { width: 3750, height: 5550 });
   assert.equal(PIECES["13x19"].border, 0);
@@ -139,6 +141,10 @@ test("a sheet of one kind holds what was promised", () => {
     "13x19": 1,
     "A4-panel": 2,
     "A3-panel": 1,
+    "A5-borderless": 4,
+    "A4-borderless": 2,
+    "A3-borderless": 1,
+    "13x19-borderless": 1,
   };
   for (const [id, count] of Object.entries(promised)) {
     assert.equal(sheetCapacity(id as PieceId), count, id);
@@ -313,6 +319,19 @@ test("a sheet says what it still has room for", () => {
   assert.deepEqual(room({ A4: 2 }), {});
   assert.deepEqual(room({ A5: 3 }), { A5: 1 });
   assert.equal(room({ mini: 1 }).mini, 17);
+});
+
+test("a poster with no border shares a sheet, cut at the edge of its artwork", () => {
+  const sheets = planSheets(prints({ A4: 1, "A4-borderless": 1 }));
+  assert.equal(sheets.length, 1);
+  const placed = sheetPieces(sheets[0]);
+  const plain = placed.find((entry) => entry.piece === "A4-borderless")!;
+  const framed = placed.find((entry) => entry.piece === "A4")!;
+  assert.deepEqual(plain.cell, plain.art);
+  assert.ok(framed.cell.width > framed.art.width && framed.cell.height > framed.art.height);
+  // A mark runs along each side of the artwork itself.
+  const marks = cutMarks(sheets[0]);
+  assert.ok(marks.some((mark) => Math.abs(mark.x + mark.width - plain.art.x) <= mark.width));
 });
 
 test("no sheets for no prints", () => {

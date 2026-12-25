@@ -46,8 +46,11 @@ export const PAPERS: Record<PaperId, Paper> = {
 
 export const PAPER_IDS = Object.keys(PAPERS) as PaperId[];
 
-/** One panel of a split poster is its own kind of piece: it has no border. */
-export type PosterPieceId = SizeId | `${SizeId}-panel`;
+/**
+ * One panel of a split poster is its own kind of piece, and so is a poster the
+ * customer asked for without a border: both are cut at the edge of the artwork.
+ */
+export type PosterPieceId = SizeId | `${SizeId}-panel` | `${SizeId}-borderless`;
 export type PieceId = PhotoFormatId | PosterPieceId;
 
 export type Piece = {
@@ -64,7 +67,8 @@ export type Piece = {
 };
 
 /**
- * The white border left around each poster size, outside the full artwork.
+ * The white border left around each poster size, outside the full artwork,
+ * unless the customer chose no border.
  *
  * All about 2% of the artwork's width, to match the 13 × 19, whose border is
  * the 0.25″ of its own paper that a printer cannot reach.
@@ -73,16 +77,18 @@ export const POSTER_BORDER_MM: Record<Exclude<SizeId, "13x19">, number> = { A5: 
 
 const px = (mm: number) => Math.round((mm / 25.4) * PRINT_DPI);
 
-function posterPiece(sizeId: SizeId, panel: boolean): Piece {
+type PosterForm = "bordered" | "panel" | "borderless";
+
+function posterPiece(sizeId: SizeId, form: PosterForm): Piece {
   const label = SIZES.find((size) => size.id === sizeId)!.label;
   const fullSheet = sizeId === "13x19";
   return {
-    id: panel ? `${sizeId}-panel` : sizeId,
-    label: panel ? `${label} split panel` : label,
+    id: posterPieceId(sizeId, form),
+    label: { bordered: label, panel: `${label} split panel`, borderless: `${label} no border` }[form],
     paper: "13x19",
     // The A-series print files are 300 dpi already, so this is their own size.
     art: fullSheet ? PAPERS["13x19"].pixels : targetPixels(sizeId, "portrait"),
-    border: panel || sizeId === "13x19" ? 0 : px(POSTER_BORDER_MM[sizeId]),
+    border: form !== "bordered" || sizeId === "13x19" ? 0 : px(POSTER_BORDER_MM[sizeId]),
     fullSheet,
   };
 }
@@ -104,12 +110,21 @@ export const PIECES: Record<PieceId, Piece> = Object.fromEntries(
     photoPiece("retro-a6"),
     photoPiece("retro-35x42"),
     photoPiece("mini"),
-    ...SIZES.flatMap((size) => [posterPiece(size.id, false), posterPiece(size.id, true)]),
+    ...SIZES.flatMap((size) => [
+      posterPiece(size.id, "bordered"),
+      posterPiece(size.id, "panel"),
+      posterPiece(size.id, "borderless"),
+    ]),
   ].map((piece) => [piece.id, piece]),
 ) as Record<PieceId, Piece>;
 
 export const PIECE_IDS = Object.keys(PIECES) as PieceId[];
 
-export function posterPieceId(sizeId: SizeId, panel: boolean): PosterPieceId {
-  return panel ? `${sizeId}-panel` : sizeId;
+export function posterPieceId(sizeId: SizeId, form: PosterForm): PosterPieceId {
+  return form === "bordered" ? sizeId : `${sizeId}-${form}`;
+}
+
+/** The size a poster piece is printed at: "A4-panel" → "A4". */
+export function posterSizeId(piece: PosterPieceId): SizeId {
+  return piece.replace(/-(panel|borderless)$/, "") as SizeId;
 }
