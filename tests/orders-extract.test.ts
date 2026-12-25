@@ -392,3 +392,50 @@ test("a folder with both a whole poster and panels is only printed when it is kn
   assert.equal(panelOf("A3-p2.png"), 1);
   assert.equal(panelOf("A3.png"), null);
 });
+
+const attrs = (notes: Record<string, string>) => Object.entries(notes).map(([key, value]) => ({ key, value }));
+
+test("a joined line is taken apart into the posters it was made of", () => {
+  const items = orderItems(order([
+    line({ quantity: 3, customAttributes: attrs({
+      "Print 1 copies": "2", "Print 1 Artwork": CDN, "Print 1 Crop": "1,2,3,4", "Print 1 Note": "Matte please",
+      "Print 2 copies": "1", "Print 2 Artwork": `${CDN}?2`, "Print 2 Border": "No border",
+      coupon: "BUY 4 GET 3 FREE",
+    }) }),
+    line({ id: "gid://shopify/LineItem/2" }),
+  ]));
+  assert.deepEqual(items.map((item) => [item.lineId.split("/").pop(), item.quantity, item.photos.length, item.borderless ?? false, item.status]), [
+    ["1#1", 2, 1, false, "waiting"],
+    ["1#2", 1, 1, true, "waiting"],
+    ["2", 1, 1, false, "waiting"],
+  ]);
+  assert.equal(items[0].note, "Matte please");
+  assert.equal(items[0].photos[0].crop, "1,2,3,4");
+  assert.equal(items[1].photos[0].url, `${CDN}?2`);
+});
+
+test("a joined line split into paid and free copies is not printed twice", () => {
+  const notes = attrs({ "Print 1 copies": "4", "Print 2 copies": "3", "Print 2 Border": "No border" });
+  const poster = { handle: "mount-fuji", product: { handle: "mount-fuji", driveFolder: { value: "https://drive.google.com/drive/folders/abc" } } };
+  const items = orderItems(order([
+    line({ ...poster, quantity: 4, customAttributes: notes }),
+    line({ ...poster, id: "gid://shopify/LineItem/2", quantity: 3, customAttributes: [...notes, { key: "coupon", value: "x" }] }),
+  ]));
+  assert.deepEqual(items.map((item) => [item.quantity, item.borderless ?? false, item.status]), [[4, false, "waiting"], [3, true, "waiting"]]);
+});
+
+test("a free gift joined to a paid pack keeps its photos apart from it", () => {
+  const photos = (n: number) => Object.fromEntries([1, 2, 3, 4, 5].map((i) => [`Print ${n} Artwork${i > 1 ? ` ${i}` : ""}`, `${CDN}?${n}${i}`]));
+  const items = orderItems(order([line({
+    handle: "mini-pocket-prints-pack-of-5", product: { handle: "mini-pocket-prints-pack-of-5" }, variantTitle: "Set of 5",
+    variant: { selectedOptions: [{ name: "Quantity", value: "Set of 5" }] }, quantity: 2,
+    customAttributes: attrs({ "Print 1 copies": "1", "_Print 1 gift": "1", ...photos(1), "Print 2 copies": "1", ...photos(2) }),
+  })]));
+  assert.deepEqual(items.map((item) => [item.gift, item.quantity, item.photos.length, item.status]), [[true, 1, 5, "waiting"], [false, 1, 5, "waiting"]]);
+});
+
+test("a joined line whose notes don't add up is not printed at a guess", () => {
+  const items = orderItems(order([line({ quantity: 5, customAttributes: attrs({ "Print 1 copies": "2", "Print 1 Artwork": CDN }) })]));
+  assert.equal(items[0].status, "failed");
+  assert.match(items[0].error ?? "", /5 of these were ordered but the notes describe 2/);
+});

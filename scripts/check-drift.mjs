@@ -111,6 +111,17 @@ const MIRRORS = [
     },
   },
   {
+    // How the storefront notes what went into a joined order line. Studio
+    // could not take such a line apart if the words changed.
+    what: "joined line notes",
+    theirs: new URL("src/lib/joined-lines.ts", STOREFRONT),
+    ours: new URL("src/lib/orders/extract.ts", ROOT),
+    extract(source) {
+      const found = [...source.matchAll(/\b(JOINED_PREFIX|JOINED_COPIES)\s*=\s*"([^"]+)"/g)];
+      return found.length === 2 ? found.map((match) => `${match[1]}=${match[2]}`).sort() : [];
+    },
+  },
+  {
     what: "Admin API version",
     theirs: new URL("src/lib/shopify/env.ts", STOREFRONT),
     ours: new URL("src/lib/shopify/env.ts", ROOT),

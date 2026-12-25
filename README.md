@@ -172,6 +172,11 @@ size), never "fit to page".
   border. The sizes are in `src/lib/orders/pieces.ts`. Split-poster panels in A4
   and A3 have no border: their marks are at the edge of the artwork. A 13 × 19
   fills its file, so the paper's own 0.25 in edge is its border and it is not cut.
+- **Joined lines.** The storefront sometimes puts several posters of one size on
+  one order line (Razorpay would over-discount them otherwise) and notes each as
+  `Print 1 copies`, `Print 1 Artwork`, `Print 2 Border` … Studio takes them apart
+  again (`separateLines` in `extract.ts`). If the copies in the notes don't add up
+  to the number ordered, the items fail with a reason instead of printing.
 - **No border.** When a customer picks "No border" on a single poster (the line
   property `Border: No border`), its cut marks sit at the edge of the artwork, as for
   a split panel. A 13 × 19 has no room for marks: trim it by hand to the picture,

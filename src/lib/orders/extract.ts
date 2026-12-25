@@ -59,6 +59,70 @@ function wantsNoBorder(line: ShopifyLine): boolean {
   );
 }
 
+/**
+ * The storefront joins several cart lines of one size into one order line when
+ * Razorpay would otherwise over-discount them, and writes what each was as
+ * "Print 1 copies", "Print 1 Artwork", "Print 2 copies", "Print 2 Border" …
+ * Mirrored from its `src/lib/joined-lines.ts` (see `scripts/check-drift.mjs`).
+ */
+export const JOINED_PREFIX = "Print";
+export const JOINED_COPIES = "copies";
+
+/** `problem` is set when the notes on a joined line don't add up. */
+type SeparateLine = ShopifyLine & { problem?: string };
+
+/** "Print 2 Border" → [2, "Border"], "_Print 1 gift" → [1, "_gift"], else null. */
+function joinedKey(key: string): [number, string] | null {
+  const match = key.match(new RegExp(`^(_?)${JOINED_PREFIX} (\\d+) (.+)$`));
+  return match ? [Number(match[2]), match[1] + match[3]] : null;
+}
+
+/**
+ * The order's lines with joined ones taken apart again, so everything after
+ * this sees one line per design, as it was in the cart.
+ *
+ * Razorpay may put the free copies of a joined line on a line of their own,
+ * with the same notes. Those are counted together first: the notes describe
+ * all the copies, and reading them on each line would print everything twice.
+ */
+function separateLines(lines: ShopifyLine[]): SeparateLine[] {
+  const groups: { line: ShopifyLine; ordered: number; notes: string | null }[] = [];
+
+  for (const line of lines) {
+    const own = line.customAttributes.filter(({ key }) => joinedKey(key));
+    const notes = own.length === 0 ? null : JSON.stringify([
+      line.product?.handle,
+      line.variantTitle,
+      own.map(({ key, value }) => [key, value]).sort(),
+    ]);
+    const same = notes && groups.find((group) => group.notes === notes);
+    if (same) same.ordered += line.quantity;
+    else groups.push({ line, ordered: line.quantity, notes });
+  }
+
+  return groups.flatMap(({ line, ordered, notes }) => {
+    if (!notes) return [line];
+
+    const parts = new Map<number, ShopifyLine["customAttributes"]>();
+    for (const { key, value } of line.customAttributes) {
+      const read = joinedKey(key);
+      if (read) parts.set(read[0], [...(parts.get(read[0]) ?? []), { key: read[1], value }]);
+    }
+    const separate = [...parts].sort(([a], [b]) => a - b).map(([number, attributes]) => ({
+      ...line,
+      id: `${line.id}#${number}`,
+      quantity: Number(attributes.find(({ key }) => key === JOINED_COPIES)?.value) || 0,
+      customAttributes: attributes.filter(({ key }) => key !== JOINED_COPIES),
+    }));
+
+    // The count is the check that no note was lost on the way.
+    const noted = separate.reduce((sum, part) => sum + part.quantity, 0);
+    if (noted === ordered && separate.every((part) => part.quantity > 0)) return separate;
+    const problem = `${ordered} of these were ordered but the notes describe ${noted}. Check this line in Shopify.`;
+    return separate.map((part) => ({ ...part, problem }));
+  });
+}
+
 /** "Artwork" → 0, "Artwork 3" → 2, anything else → null. */
 export function photoIndex(key: string, name: string): number | null {
   if (key === name) return 0;
@@ -152,91 +216,89 @@ function catalogueItem(line: ShopifyLine): OrderItem {
  * else is a catalogue poster (see catalogueItem).
  */
 export function orderItems(order: ShopifyOrder): OrderItem[] {
-  const items: OrderItem[] = [];
+  return separateLines(order.lines).map((line) => {
+    const item = lineItem(line);
+    return line.problem ? { ...item, status: "failed", error: line.problem } : item;
+  });
+}
 
-  for (const line of order.lines) {
-    const handle = line.product?.handle ?? "";
-    const kind = ORDER_PRODUCTS[handle];
-    if (!kind) {
-      items.push(catalogueItem(line));
-      continue;
-    }
+function lineItem(line: ShopifyLine): OrderItem {
+  const handle = line.product?.handle ?? "";
+  const kind = ORDER_PRODUCTS[handle];
+  if (!kind) return catalogueItem(line);
 
-    const photos: OrderPhoto[] = [];
-    const crops = new Map<number, string>();
-    let note: string | undefined;
-    let gift = false;
+  const photos: OrderPhoto[] = [];
+  const crops = new Map<number, string>();
+  let note: string | undefined;
+  let gift = false;
 
-    for (const { key, value } of line.customAttributes) {
-      if (key === GIFT) gift = true;
-      if (key === NOTE && value?.trim()) note = value.trim();
-      if (!value) continue;
+  for (const { key, value } of line.customAttributes) {
+    if (key === GIFT) gift = true;
+    if (key === NOTE && value?.trim()) note = value.trim();
+    if (!value) continue;
 
-      const art = photoIndex(key, ART);
-      if (art !== null) photos[art] = { index: art, url: value.trim() };
-      const crop = photoIndex(key, CROP);
-      if (crop !== null) crops.set(crop, value);
-    }
-
-    const ordered = photos
-      .filter((photo): photo is OrderPhoto => Boolean(photo))
-      .map((photo) => ({
-        ...photo,
-        ...(crops.has(photo.index) ? { crop: crops.get(photo.index) } : {}),
-      }));
-
-    const size = sizeOf(line);
-    const missing = ordered.length === 0;
-
-    // A photo set is a bordered print per photo, put on a sheet with others.
-    // Its print is told by the product and the size, not by an A-series size.
-    const set = kind === "photo-set";
-    const format = set ? photoFormatFor(handle, size.label) : undefined;
-    const expectedPhotos = set
-      ? setSize(line.variant?.selectedOptions.find((entry) => entry.name === "Quantity")?.value)
-      : undefined;
-
-    // The free-gift pack goes the same way as a paid set. If the customer never
-    // added photos to it there is simply nothing to print, which is not a
-    // problem to chase: it is noted and the line counts as done.
-    const noGiftPhotos = gift && set && missing;
-    const unknownFormat = set && !missing && !format;
-    const status: OrderItem["status"] = noGiftPhotos
-      ? "done"
-      : missing || unknownFormat
-        ? "failed"
-        : "waiting";
-    const error = noGiftPhotos
-      ? undefined
-      : missing
-        ? "This line has no artwork attached."
-        : unknownFormat
-          ? `Could not tell which print was bought ("${size.label || "none"}").`
-          : undefined;
-
-    items.push({
-      lineId: line.id,
-      title: line.title,
-      handle,
-      kind,
-      sizeId: set ? null : size.id,
-      ...(set ? { format: format ?? null, expectedPhotos: expectedPhotos ?? null } : {}),
-      sizeLabel: size.label,
-      quantity: Math.max(1, line.quantity),
-      ...(kind === "poster" && wantsNoBorder(line) ? { borderless: true } : {}),
-      gift,
-      ...(note ? { note } : {}),
-      photos: ordered,
-      status,
-      ...(error ? { error } : {}),
-      warnings: noGiftPhotos
-        ? ["The customer did not add photos to the free gift, so there is nothing to print for it."]
-        : [],
-      files: [],
-    });
+    const art = photoIndex(key, ART);
+    if (art !== null) photos[art] = { index: art, url: value.trim() };
+    const crop = photoIndex(key, CROP);
+    if (crop !== null) crops.set(crop, value);
   }
 
-  return items;
+  const ordered = photos
+    .filter((photo): photo is OrderPhoto => Boolean(photo))
+    .map((photo) => ({
+      ...photo,
+      ...(crops.has(photo.index) ? { crop: crops.get(photo.index) } : {}),
+    }));
+
+  const size = sizeOf(line);
+  const missing = ordered.length === 0;
+
+  // A photo set is a bordered print per photo, put on a sheet with others.
+  // Its print is told by the product and the size, not by an A-series size.
+  const set = kind === "photo-set";
+  const format = set ? photoFormatFor(handle, size.label) : undefined;
+  const expectedPhotos = set
+    ? setSize(line.variant?.selectedOptions.find((entry) => entry.name === "Quantity")?.value)
+    : undefined;
+
+  // The free-gift pack goes the same way as a paid set. If the customer never
+  // added photos to it there is simply nothing to print, which is not a
+  // problem to chase: it is noted and the line counts as done.
+  const noGiftPhotos = gift && set && missing;
+  const unknownFormat = set && !missing && !format;
+  const status: OrderItem["status"] = noGiftPhotos
+    ? "done"
+    : missing || unknownFormat
+      ? "failed"
+      : "waiting";
+  const error = noGiftPhotos
+    ? undefined
+    : missing
+      ? "This line has no artwork attached."
+      : unknownFormat
+        ? `Could not tell which print was bought ("${size.label || "none"}").`
+        : undefined;
+
+  return {
+    lineId: line.id,
+    title: line.title,
+    handle,
+    kind,
+    sizeId: set ? null : size.id,
+    ...(set ? { format: format ?? null, expectedPhotos: expectedPhotos ?? null } : {}),
+    sizeLabel: size.label,
+    quantity: Math.max(1, line.quantity),
+    ...(kind === "poster" && wantsNoBorder(line) ? { borderless: true } : {}),
+    gift,
+    ...(note ? { note } : {}),
+    photos: ordered,
+    status,
+    ...(error ? { error } : {}),
+    warnings: noGiftPhotos
+      ? ["The customer did not add photos to the free gift, so there is nothing to print for it."]
+      : [],
+    files: [],
+  };
 }
 
 /**
