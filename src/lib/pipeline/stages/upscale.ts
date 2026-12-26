@@ -1,7 +1,7 @@
 import "server-only";
 
 import { access, rm, writeFile } from "node:fs/promises";
-import sharp from "sharp";
+import sharp, { type Sharp } from "sharp";
 
 import { measureOversize } from "@/lib/image/detail";
 import { jobAsset } from "@/lib/pipeline/paths";
@@ -143,6 +143,94 @@ export function planUpscale(source: {
 }
 
 /**
+ * How a customer's own photo may be enlarged.
+ *
+ * The model redraws what it is shown. On poster art that is the point; on
+ * someone's face it changes the person: eyes get narrower, glasses bend, skin
+ * turns to plastic. Measured with a face matcher on 37 faces enlarged 2.5x, it
+ * kept 0.83 of the likeness where plain enlarging kept 0.90.
+ *
+ *   - `plain`: resampled, nothing invented. For prints held in the hand.
+ *   - `kept`: the same, plus a little of the model's finest detail, with
+ *     everything the photo does hold put back from the photo itself. As true
+ *     to the face as `plain`, and crisper on a large poster.
+ */
+export type PhotoUpscale = "plain" | "kept";
+
+/** Up to this enlargement a photo is resampled whatever was asked for. */
+const PLAIN_UP_TO = 2;
+
+/** How much of the model's extra detail goes on top of a photo. */
+const PHOTO_DETAIL = 0.5;
+
+/**
+ * Enlarge a photo without letting the model decide what is in it.
+ *
+ * The model's picture is brought down to the photo's own size and back up:
+ * what that round trip loses is exactly the detail finer than the photo could
+ * hold. Only that is added to the plain enlargement, at part strength.
+ */
+async function enlargePhoto(options: {
+  source: string;
+  master: string;
+  size: Size;
+  target: Size;
+  mode: PhotoUpscale;
+  iccPath: string | null;
+}): Promise<void> {
+  const { source, master, size, target, mode, iccPath } = options;
+  const fill = { kernel: "lanczos3", fit: "fill" } as const;
+  const upright = () => sharp(source).autoOrient().flatten({ background: "#ffffff" });
+  const finish = (image: Sharp) =>
+    (iccPath ? image.withIccProfile(iccPath) : image)
+      .withMetadata()
+      .png({ compressionLevel: 6 })
+      .toFile(master);
+
+  if (mode === "plain" || target.width / size.width <= PLAIN_UP_TO) {
+    await finish(upright().resize(target.width, target.height, fill));
+    return;
+  }
+
+  const inputPath = `${master}.oriented.png`;
+  const aiPath = `${master}.ai4x.png`;
+  try {
+    await upright()
+      .resize(
+        Math.min(size.width, Math.ceil(target.width / MODEL_SCALE)),
+        Math.min(size.height, Math.ceil(target.height / MODEL_SCALE)),
+        fill,
+      )
+      .blur(MODEL_INPUT_BLUR)
+      .png({ compressionLevel: 1 })
+      .toFile(inputPath);
+    await aiUpscale4x(inputPath, aiPath);
+
+    const pixels = (image: Sharp) =>
+      image.resize(target.width, target.height, fill).toColourspace("srgb").raw().toBuffer();
+    const small = await sharp(aiPath)
+      .resize(size.width, size.height, fill)
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+    const [photo, model, coarse] = await Promise.all([
+      pixels(upright()),
+      pixels(sharp(aiPath).removeAlpha()),
+      pixels(sharp(small).removeAlpha()),
+    ]);
+    if (photo.length !== model.length || photo.length !== coarse.length) {
+      throw new Error("the enlarged photo and the model's version differ in size");
+    }
+    for (let i = 0; i < photo.length; i++) {
+      const value = photo[i] + PHOTO_DETAIL * (model[i] - coarse[i]);
+      photo[i] = value < 0 ? 0 : value > 255 ? 255 : Math.round(value);
+    }
+    await finish(sharp(photo, { raw: { ...target, channels: 3 }, limitInputPixels: false }));
+  } finally {
+    await Promise.all([rm(inputPath, { force: true }), rm(aiPath, { force: true })]);
+  }
+}
+
+/**
  * Turn one source image into the master the print files are cut from,
  * resampling upward only when it is short of what the sizes need.
  *
@@ -161,11 +249,15 @@ export async function buildMaster(options: {
   worstDpi: number;
   /** Only for the log line. */
   label: string;
-}): Promise<{ upscaled: boolean }> {
+  /** Set for a customer's own photo: how it may be enlarged. */
+  photo?: PhotoUpscale;
+}): Promise<{ upscaled: boolean; oversize: number }> {
   const { source, master, width, height, worstDpi, label } = options;
   const started = Date.now();
   const oversize = await measureOversize(source);
-  const plan = planUpscale({ width, height, worstDpi, oversize });
+  // A photo with the pixels is left alone even when it measures soft: a phone's
+  // blurred background or smoothed skin is what the photo looks like.
+  const plan = planUpscale({ width, height, worstDpi, oversize: options.photo ? 1 : oversize });
 
   // ICC profile from the ORIGINAL source: the AI stage works in raw pixel
   // buffers, which carry no colour metadata, so it has to be reattached here
@@ -186,6 +278,13 @@ export async function buildMaster(options: {
       .withMetadata()
       .png({ compressionLevel: 6 })
       .toFile(master);
+  } else if (options.photo) {
+    const { target } = plan;
+    await enlargePhoto({ source, master, size: { width, height }, target, mode: options.photo, iccPath });
+    if (iccPath) await rm(iccPath, { force: true });
+    console.log(
+      `upscale: ${label} photo ${width}x${height} -> ${target.width}x${target.height} (${options.photo}) in ${((Date.now() - started) / 1000).toFixed(1)}s`,
+    );
   } else {
     const { width: targetWidth, height: targetHeight } = plan.target;
     const { width: modelWidth, height: modelHeight } = plan.modelInput;
@@ -248,7 +347,7 @@ export async function buildMaster(options: {
     );
   }
 
-  return { upscaled: plan.kind === "model" };
+  return { upscaled: plan.kind === "model", oversize };
 }
 
 /**
@@ -294,7 +393,7 @@ export async function upscale(job: PosterJob): Promise<ProbeResult> {
   const worstDpi = Math.min(
     ...sizeIdsFor(job.kind).map((id) => job.probe!.dpiBySize[id]),
   );
-  const { upscaled } = await buildMaster({
+  const { upscaled, oversize } = await buildMaster({
     source,
     master,
     width,
@@ -314,6 +413,10 @@ export async function upscale(job: PosterJob): Promise<ProbeResult> {
     ...size,
     upscaled,
     dpiBySize: dpiBySize(size, job.kind),
+    sourceDpiBySize: dpiBySize(
+      { width: width / oversize, height: height / oversize },
+      job.kind,
+    ),
     // Recomputed rather than carried over: a resample can change the aspect
     // ratio slightly through rounding, and coverage is derived from it.
     coverage: coverageFor(size, job.kind),

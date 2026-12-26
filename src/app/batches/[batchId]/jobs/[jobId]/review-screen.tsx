@@ -28,7 +28,7 @@ import {
   requiredTagsFor,
 } from "@/lib/print/tags";
 import { productOrientation } from "@/lib/print/orientation";
-import { sizesFor } from "@/lib/print/sizes";
+import { DPI_FLOOR, sizesFor, sizesTooBigFor } from "@/lib/print/sizes";
 import { formatTitle } from "@/lib/print/title";
 import type { PartialPriceTable, PriceTable as Prices } from "@/lib/print/pricing";
 import { driveFolderUrl } from "@/lib/drive/naming";
@@ -507,6 +507,8 @@ export function ReviewScreen({
   }
 
   const lowRes = job.assets.some((a) => a.sizeId === sizeId && a.lowRes);
+  const sourceDpi = job.probe?.sourceDpiBySize?.[sizeId];
+  const tooSmall = sizesTooBigFor(job.probe).includes(sizeId);
   // The crop as it stands in this form — unsaved drags included — resolved by
   // the same function the renderer uses.
   const cropState = { ...job, cropOverrides: crops, cropFrame };
@@ -655,6 +657,16 @@ export function ReviewScreen({
             action={
               <span className="flex flex-wrap items-center justify-end gap-2">
                 {lowRes ? <Badge tone="danger">below 250dpi</Badge> : null}
+                {sourceDpi !== undefined && sourceDpi < DPI_FLOOR ? (
+                  <Badge
+                    tone={tooSmall ? "danger" : "neutral"}
+                    title="Real detail in the original at this size, before upscaling"
+                  >
+                    {tooSmall
+                      ? `original too small: ${sourceDpi}dpi`
+                      : `original ${sourceDpi}dpi`}
+                  </Badge>
+                ) : null}
                 <CropSourceBadge
                   source={resolved.source}
                   review={aiReview}

@@ -7,6 +7,7 @@ import { useMemo, useState, type CSSProperties } from "react";
 import { BulkEditor } from "@/components/bulk-editor";
 import { Badge, Button, Empty } from "@/components/ui";
 import { useBatchStream } from "@/components/use-batch-stream";
+import { sizesTooBigFor } from "@/lib/print/sizes";
 import { COVERAGE_WARN, driveFiled, type PosterJob } from "@/lib/print/types";
 
 /**
@@ -196,6 +197,7 @@ function JobCard({
     null;
 
   const lowRes = [...new Set(job.assets.filter((a) => a.lowRes).map((a) => a.sizeId))];
+  const tooSmall = sizesTooBigFor(job.probe);
   const coverage = job.probe?.coverage ?? 1;
   const reviewable = job.assets.length > 0;
   const duplicates = job.probe?.duplicates ?? [];
@@ -299,6 +301,14 @@ function JobCard({
             {lowRes.length > 0 ? (
               <Badge tone="danger" title={`Below 250dpi at ${lowRes.join(", ")}`}>
                 low-res
+              </Badge>
+            ) : null}
+            {tooSmall.length > 0 ? (
+              <Badge
+                tone="danger"
+                title={`The original has too little detail for ${tooSmall.join(", ")}. Find a bigger file for a clean print.`}
+              >
+                small original
               </Badge>
             ) : null}
             {driveFiled(job) ? (

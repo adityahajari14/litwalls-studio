@@ -10,6 +10,8 @@
     "check:drift": "node scripts/check-drift.mjs",
     "check:drive-links": "node scripts/check-drive-links.mjs",
     "test": "node --conditions react-server --import ./tests/alias-hook.mjs --test \"tests/**/*.test.ts\"",
+    "find:soft": "node --conditions react-server --import ./tests/alias-hook.mjs scripts/find-soft-posters.ts",
+    "redo:soft": "node --env-file=.env.local --conditions react-server --import ./tests/alias-hook.mjs scripts/redo-soft-posters.ts",
     "models:fetch": "node scripts/fetch-upscale-model.mjs",
     "postinstall": "node scripts/fetch-upscale-model.mjs"
   },

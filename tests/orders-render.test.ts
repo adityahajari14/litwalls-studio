@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import sharp from "sharp";
 
-import { frameArtwork, renderOrderPhoto } from "../src/lib/orders/render.ts";
+import { PHOTO_FORMATS, printLayout } from "../src/lib/orders/photo-formats.ts";
+import { frameArtwork, renderOrderPhoto, renderPhotoPrint } from "../src/lib/orders/render.ts";
 
 /**
  * These run the real image code on synthetic photos. The two things they guard
@@ -229,4 +230,63 @@ test("a split comes out as three panels of the size bought, side by side", async
   }
   assert.ok(isRed(await pixel(result.files[1].path, 1240, 1750)), "middle panel is the red third");
   assert.ok(isBlue(await pixel(result.files[2].path, 1240, 1750)), "last panel is the blue third");
+});
+
+/** A photo-like picture: random texture, so many pixels to a grain. */
+async function texture(path: string, width: number, height: number, pixels: number) {
+  const grain = { width: Math.ceil(width / pixels), height: Math.ceil(height / pixels) };
+  const noise = Buffer.alloc(grain.width * grain.height * 3);
+  let seed = 11;
+  for (let i = 0; i < noise.length; i++) {
+    seed = (seed * 16807) % 2147483647;
+    noise[i] = 40 + (seed % 170);
+  }
+  await sharp(noise, { raw: { ...grain, channels: 3 } })
+    .resize(width, height, { kernel: "cubic", fit: "fill" })
+    .png()
+    .toFile(path);
+}
+
+test("a small retro or mini photo is only enlarged: shrunk back, it is the same photo", async () => {
+  const format = PHOTO_FORMATS["retro-a6"];
+  const { window } = printLayout(format);
+  // 195 dpi where the print wants 250, which used to send it through the model.
+  const size = { width: Math.round(window.width * 0.65), height: Math.round(window.height * 0.65) };
+  const source = join(dir, "small.png");
+  await texture(source, size.width, size.height, 10);
+  const outPath = join(dir, "small-print.png");
+  await renderPhotoPrint({ sourcePath: source, workDir: join(dir, "small-work"), outPath, format, label: "test" });
+
+  const back = await sharp(
+    await sharp(outPath)
+      .extract({ left: window.x, top: window.y, width: window.width, height: window.height })
+      .png()
+      .toBuffer(),
+  )
+    .resize(size.width, size.height, { kernel: "lanczos3", fit: "fill" })
+    .removeAlpha()
+    .raw()
+    .toBuffer();
+  const before = await sharp(source).raw().toBuffer();
+  let off = 0;
+  for (let i = 0; i < before.length; i++) off += Math.abs(before[i] - back[i]);
+  // The light print sharpening is all that is left of the difference.
+  assert.ok(off / before.length < 6, `off by ${(off / before.length).toFixed(1)} levels`);
+});
+
+test("a photo with the pixels is left alone even when it is blurred", async () => {
+  const source = join(dir, "blurred.png");
+  const fine = join(dir, "fine.png");
+  await texture(fine, 750, 1060, 1);
+  await sharp(fine).resize(3000, 4240, { kernel: "cubic" }).png().toFile(source);
+  const result = await renderOrderPhoto({
+    sourcePath: source,
+    workDir: join(dir, "blurred-work"),
+    outDir: join(dir, "blurred-out"),
+    sizeId: "A4",
+    kind: "poster",
+    label: "test",
+  });
+  assert.equal(result.upscaled, false);
+  assert.ok(result.warnings.some((w) => /enlarged before upload/.test(w)), result.warnings.join(" "));
 });

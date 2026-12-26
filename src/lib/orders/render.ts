@@ -32,8 +32,8 @@ import type { SizeId } from "@/lib/print/types";
  *   1. Apply the crop, when the storefront could not bake it into the file.
  *   2. Trim to the print's exact shape. The storefront already crops to that
  *      shape, so this normally removes nothing.
- *   3. Upscale only as far as THIS size needs, using the same planner and
- *      model as the catalogue, then cut to the exact pixel size.
+ *   3. Enlarge only as far as THIS size needs, in the way that keeps what is in
+ *      the photo (see `PhotoUpscale`), then cut to the exact pixel size.
  *   4. Sharpen lightly and tag the real print density (PNG, lossless).
  */
 
@@ -57,6 +57,18 @@ export type OrderRenderResult = {
   /** The size of the finished sheet, for the whole poster or one panel. */
   sheet: { width: number; height: number };
 };
+
+/**
+ * A photo that passed on its pixel count but was enlarged before it reached us.
+ * Nothing to say when the pixel count already raised a warning.
+ */
+function enlargedWarning(worstDpi: number, oversize: number): string[] {
+  const real = Math.round(worstDpi / oversize);
+  if (worstDpi < DPI_FLOOR || real >= DPI_HARD_FLOOR) return [];
+  return [
+    `This photo was enlarged before upload: about ${real} dpi of real detail at this size. It may print soft.`,
+  ];
+}
 
 /** How far the photo's shape may be off the print's before it is worth a mention. */
 const SHAPE_TOLERANCE = 0.03;
@@ -211,17 +223,19 @@ export async function renderOrderPhoto(input: OrderRenderInput): Promise<OrderRe
         `Very low resolution: about ${worstDpi} dpi at this size before upscaling. It will print soft.`,
       );
     } else if (worstDpi < DPI_FLOOR) {
-      warnings.push(`Small photo: about ${worstDpi} dpi at this size, so it was upscaled.`);
+      warnings.push(`Small photo: about ${worstDpi} dpi at this size, so it was enlarged.`);
     }
 
-    const { upscaled } = await buildMaster({
+    const { upscaled, oversize } = await buildMaster({
       source: framed,
       master,
       width: framedSize.width,
       height: framedSize.height,
       worstDpi,
       label,
+      photo: "kept",
     });
+    warnings.push(...enlargedWarning(worstDpi, oversize));
 
     // 4. Cut to the exact size and write the print files.
     const density = printDpi(sizeId);
@@ -323,17 +337,19 @@ export async function renderPhotoPrint(
         `Very low resolution: about ${worstDpi} dpi at this size before upscaling. It will print soft.`,
       );
     } else if (worstDpi < DPI_FLOOR) {
-      warnings.push(`Small photo: about ${worstDpi} dpi at this size, so it was upscaled.`);
+      warnings.push(`Small photo: about ${worstDpi} dpi at this size, so it was enlarged.`);
     }
 
-    const { upscaled } = await buildMaster({
+    const { upscaled, oversize } = await buildMaster({
       source: framed,
       master,
       width: framedSize.width,
       height: framedSize.height,
       worstDpi,
       label,
+      photo: "plain",
     });
+    warnings.push(...enlargedWarning(worstDpi, oversize));
 
     // The window, in sRGB. It is built without the finishing step's "keep the
     // profile" so that a photo in a wider colour space is converted rather than

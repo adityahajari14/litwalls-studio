@@ -1,6 +1,6 @@
 import "server-only";
 
-import sharp from "sharp";
+import sharp, { type Sharp } from "sharp";
 
 /**
  * How much bigger an image is than the detail it actually holds.
@@ -60,19 +60,67 @@ const ABSENT = 0.065;
  */
 const WINDOW = 2400;
 
+/**
+ * Short edge, in pixels, a very large image is brought down to before it is
+ * measured a second time. About the short edge of the biggest single print.
+ */
+const PRINT_EDGE = 3000;
+
+/**
+ * See the top of this file for what the number means.
+ *
+ * A file blown up by more than the largest candidate defeats the test at its
+ * own size. The blow-up is not perfectly smooth: it was sharpened, or saved as
+ * a JPEG at the large size, and that faint residue sits where the test looks
+ * for detail. An 8832px poster holding ~1000px of artwork read as perfectly
+ * sharp that way, skipped the model, and printed as a blur.
+ *
+ * So anything much larger than a print is also measured at about the size it
+ * is printed, where the residue has averaged away and the blur has not. If it
+ * is still oversized THERE, both shrinks count. If it is sharp there, the
+ * print has all the detail it can show and the measurement at full size stands.
+ */
 export async function measureOversize(path: string): Promise<number> {
   const meta = await sharp(path).metadata();
   if (!meta.width || !meta.height) return 1;
 
-  const width = Math.min(meta.width, WINDOW);
-  const height = Math.min(meta.height, WINDOW);
+  const shrink = Math.min(meta.width, meta.height) / PRINT_EDGE;
+  if (shrink >= 1.5) {
+    const width = Math.round(meta.width / shrink);
+    const height = Math.round(meta.height / shrink);
+    const reduced = await sharp(path)
+      .resize(width, height, { fit: "fill", kernel: "lanczos3" })
+      .removeAlpha()
+      .greyscale()
+      .toColourspace("b-w")
+      .raw()
+      .toBuffer();
+    const atPrintSize = await oversizeOf(
+      sharp(reduced, { raw: { width, height, channels: 1 } }),
+      width,
+      height,
+    );
+    if (atPrintSize > 1) return shrink * atPrintSize;
+  }
+
+  return oversizeOf(sharp(path), meta.width, meta.height);
+}
+
+/** The measurement itself, on the middle of one image at the size it is given. */
+async function oversizeOf(
+  image: Sharp,
+  fullWidth: number,
+  fullHeight: number,
+): Promise<number> {
+  const width = Math.min(fullWidth, WINDOW);
+  const height = Math.min(fullHeight, WINDOW);
   // Too small for the deepest shrink to leave anything to measure.
   if (Math.min(width, height) < 256) return 1;
 
-  const luma = await sharp(path)
+  const luma = await image
     .extract({
-      left: (meta.width - width) >> 1,
-      top: (meta.height - height) >> 1,
+      left: (fullWidth - width) >> 1,
+      top: (fullHeight - height) >> 1,
       width,
       height,
     })

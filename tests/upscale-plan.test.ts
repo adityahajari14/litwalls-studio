@@ -7,7 +7,9 @@ import { after, before, test } from "node:test";
 import sharp from "sharp";
 
 import { measureOversize } from "../src/lib/image/detail.ts";
+import { dpiBySize } from "../src/lib/pipeline/stages/probe.ts";
 import { planUpscale } from "../src/lib/pipeline/stages/upscale.ts";
+import { sizesTooBigFor } from "../src/lib/print/sizes.ts";
 
 /**
  * The upscale plan decides how many pixels the model is fed, which is both
@@ -159,6 +161,48 @@ test("artwork resampled up 4x and saved as JPEG measures as about 4x", async () 
 
   const oversize = await measureOversize(path);
   assert.ok(oversize >= 3 && oversize <= 5, `measured ${oversize}`);
+});
+
+test("artwork blown up past the largest candidate is still caught", async () => {
+  // 480px of artwork at 7200px, sharpened and saved as a JPEG at that size, the
+  // way the big web files arrive. Its own size hides the blur: 15x is far past
+  // the 6x the test reaches. The estimate lands short of the truth, never past it.
+  const path = join(dir, "x15.jpg");
+  await sharp(sharpPath)
+    .resize(7200, 7200, { kernel: "cubic" })
+    .sharpen({ sigma: 1.2 })
+    .jpeg({ quality: 85 })
+    .toFile(path);
+
+  const oversize = await measureOversize(path);
+  assert.ok(oversize >= 7 && oversize <= 15, `measured ${oversize}`);
+
+  const plan = planUpscale({ width: 7200, height: 7200, worstDpi: 363, oversize });
+  assert.equal(plan.kind, "model");
+});
+
+test("a very large file that is sharp when printed is left alone", async () => {
+  // The same artwork tiled to 4800px: every pixel of it is real detail.
+  const path = join(dir, "large-sharp.png");
+  const tile = await sharp(sharpPath).toBuffer();
+  await sharp({
+    create: { width: 4800, height: 4800, channels: 3, background: "#808080" },
+  })
+    .composite([{ input: tile, tile: true, gravity: "northwest" }])
+    .png({ compressionLevel: 1 })
+    .toFile(path);
+
+  assert.equal(await measureOversize(path), 1);
+});
+
+test("sizes the original is too small for are named, whatever the master holds", () => {
+  // A 1307x736 file as a split set: 35dpi a panel at 13x19.
+  const probe = { sourceDpiBySize: dpiBySize({ width: 1307, height: 736 }, "split3") };
+  assert.deepEqual([...sizesTooBigFor(probe)], ["A4", "A3", "13x19"]);
+  // The usual 736px single is fine at every size but only just.
+  const single = { sourceDpiBySize: dpiBySize({ width: 736, height: 1303 }, "normal") };
+  assert.deepEqual([...sizesTooBigFor(single)], []);
+  assert.deepEqual([...sizesTooBigFor(null)], []);
 });
 
 test("a blank image says nothing about sharpness and is left as sharp", async () => {

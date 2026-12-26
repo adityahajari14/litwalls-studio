@@ -179,6 +179,13 @@ export type ProbeResult = {
   /** Effective DPI at each size, given the master's real pixels. */
   dpiBySize: Record<SizeId, number>;
   /**
+   * The density at each size of the detail the SOURCE really held, before the
+   * model redrew it. `dpiBySize` is judged on the upscaled master, so it clears
+   * the floor for a thumbnail; this is the number that says it was one. Absent
+   * on jobs whose master was built before this was recorded.
+   */
+  sourceDpiBySize?: Record<SizeId, number>;
+  /**
    * Fraction of the source that survives the widest crop, 0..1.
    *
    * Exists because a split poster is very wide (three sheets side by side, so

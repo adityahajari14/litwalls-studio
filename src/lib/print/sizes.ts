@@ -239,5 +239,23 @@ export function isUnprintable(dpi: number): boolean {
   return dpi < DPI_HARD_FLOOR;
 }
 
+/**
+ * Below this much REAL detail, upscaling stops being enough.
+ *
+ * Most web artwork is ~736px wide, which is 59dpi at 13x19, and the model
+ * redraws that into a clean print. A split set spreads the same file over three
+ * sheets: at 35dpi small lettering comes out as shapes that are not letters.
+ */
+export const SOURCE_DPI_FLOOR = 50;
+
+/** The sizes a poster's own artwork is too small for, however it is upscaled. */
+export function sizesTooBigFor(
+  probe: { sourceDpiBySize?: Partial<Record<SizeId, number>> } | null | undefined,
+): SizeId[] {
+  const dpi = probe?.sourceDpiBySize;
+  if (!dpi) return [];
+  return SIZE_IDS.filter((id) => (dpi[id] ?? Infinity) < SOURCE_DPI_FLOOR);
+}
+
 /** A crop covering the whole frame — the neutral default. */
 export const FULL_FRAME: NormRect = { x: 0, y: 0, width: 1, height: 1 };
