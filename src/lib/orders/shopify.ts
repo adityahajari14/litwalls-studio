@@ -1,7 +1,7 @@
 import "server-only";
 
 import { driveFolderUrl } from "@/lib/drive/naming";
-import type { ShopifyLine, ShopifyOrder } from "@/lib/orders/extract";
+import { numericId, type ShopifyLine, type ShopifyOrder } from "@/lib/orders/extract";
 import { DONE_TAG } from "@/lib/orders/types";
 import { admin } from "@/lib/shopify/admin";
 import { ShopifyError } from "@/lib/shopify/storefront";
@@ -149,6 +149,38 @@ export async function fetchRecentOrders(
   }
 
   return found;
+}
+
+const ORDER_TAGS = /* GraphQL */ `
+  query OrderTags($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      ... on Order {
+        id
+        tags
+      }
+    }
+  }
+`;
+
+/**
+ * Which of these orders (numeric ids) carry the done tag in Shopify now.
+ *
+ * Asked by id, so it works for an order of any age. One Shopify does not return
+ * is not in the answer: nothing is known about it.
+ */
+export async function ordersMarkedReady(orderIds: string[]): Promise<Set<string>> {
+  const ready = new Set<string>();
+  for (let start = 0; start < orderIds.length; start += 100) {
+    const ids = orderIds.slice(start, start + 100).map((id) => `gid://shopify/Order/${id}`);
+    const data = await admin<{ nodes: ({ id?: string; tags?: string[] } | null)[] }>(ORDER_TAGS, { ids });
+    for (const node of data.nodes) {
+      // Shopify's tags ignore case.
+      if (node?.id && node.tags?.some((tag) => tag.toLowerCase() === DONE_TAG)) {
+        ready.add(numericId(node.id));
+      }
+    }
+  }
+  return ready;
 }
 
 const DEFINITION_CREATE = /* GraphQL */ `

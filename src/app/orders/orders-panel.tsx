@@ -92,10 +92,12 @@ export function OrdersPanel({ initial }: { initial: OrdersPayload }) {
       if (!response.ok || !body.ok) {
         setNotice({ tone: "error", text: body.error ?? "Could not reach Shopify." });
       } else {
-        setNotice({
-          tone: "ok",
-          text: body.added > 0 ? `${plural(body.added, "new order")} found.` : "No new orders.",
-        });
+        const found = body.added > 0 ? `${plural(body.added, "new order")} found.` : "No new orders.";
+        const removed =
+          body.removed > 0
+            ? ` ${plural(body.removed, "order")} already marked print-files-ready in Shopify moved to Earlier orders.`
+            : "";
+        setNotice({ tone: "ok", text: found + removed });
       }
       await refresh();
     } catch (cause) {
@@ -124,7 +126,7 @@ export function OrdersPanel({ initial }: { initial: OrdersPayload }) {
     if (ok && action === "delete") {
       setNotice({
         tone: "ok",
-        text: `Job ${String(job.number).padStart(4, "0")} deleted. Its orders are back in New orders.`,
+        text: `Job ${String(job.number).padStart(4, "0")} deleted. Its orders are back in New orders. To print them again, start a job with them before you check for new orders.`,
       });
     }
   };

@@ -66,7 +66,7 @@ export function JobCard({
     const name = `job ${String(job.number).padStart(4, "0")}`;
     if (
       confirm(
-        `Delete ${name}? Its sheets are deleted for good and its orders go back to New orders, to be prepared again.`,
+        `Delete ${name}? Its sheets are deleted for good and its orders go back to New orders. To print them again, put them in a new job before you press Check new orders: orders still tagged print-files-ready in Shopify leave New orders then.`,
       )
     ) {
       onAction("delete");

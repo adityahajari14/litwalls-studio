@@ -529,6 +529,89 @@ test("a deleted job's orders can be printed again from the start", async () => {
   assert.deepEqual(drive.slice(onDrive).map((file) => file.name), [], "nothing is uploaded twice");
 });
 
+test("an order tagged as ready in Shopify leaves New orders at the next check", async () => {
+  // Sent back by deleting its job, which leaves the tag on in Shopify.
+  const deleted = await addOrder("#1120", [catalogue("whole", "A4")]);
+  const old = await started([deleted]);
+  await idle(old);
+  assert.ok((await jobs.requestSheets(old)).ok);
+  await idle(old);
+  assert.ok((await jobs.deletePrintJob(old)).ok);
+
+  // Prepared once, then taken out of its job by cancelling it.
+  const tagged = await addOrder("#1121", [catalogue("whole", "A4"), custom("A4")]);
+  const cancelled = await started([tagged]);
+  await idle(cancelled);
+  assert.ok((await jobs.cancelPrintJob(cancelled)).ok);
+  const print = join("workspace/print-pool", (await store.readOrder(tagged))!.items[0].prints![0].file);
+  assert.ok(existsSync(print));
+
+  const plain = await addOrder("#1122", [catalogue("whole", "A4")]);
+  const gone = await addOrder("#1123", [catalogue("whole", "A4")]);
+  const raced = await addOrder("#1124", [catalogue("whole", "A4")]);
+  const inJob = await addOrder("#1125", [catalogue("whole", "A4")]);
+  const number = await started([inJob]);
+  await idle(number);
+
+  const asked: string[] = [];
+  let racedJob = 0;
+  const env = { ...process.env };
+  process.env.SHOPIFY_STORE_DOMAIN = "shop.test";
+  process.env.SHOPIFY_ADMIN_ACCESS_TOKEN = "t";
+  globalThis.fetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
+    if (new URL(String(input)).hostname !== "shop.test") return fakeFetch(input, init);
+    const { query, variables } = JSON.parse(String(init.body));
+    assert.doesNotMatch(query, /mutation/);
+    if (!variables.ids) {
+      return Response.json({ data: { orders: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } });
+    }
+    asked.push(...variables.ids);
+    // Someone presses Start job while Shopify is answering.
+    racedJob ||= await started([raced]);
+    return Response.json({
+      data: {
+        nodes: variables.ids.map((id: string) =>
+          id.endsWith(gone) ? null : { id, tags: id.endsWith(plain) ? ["vip"] : ["vip", "Print-Files-Ready"] },
+        ),
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    // Orders left over from the tests above are tagged too.
+    assert.ok((await jobs.checkNewOrders()).removed >= 1);
+    await idle(racedJob);
+    const asks = asked.length;
+    assert.equal((await jobs.checkNewOrders()).removed, 0);
+    assert.ok(asked.length > asks, "the untagged ones are asked about again");
+  } finally {
+    globalThis.fetch = fakeFetch as typeof fetch;
+    for (const key of ["SHOPIFY_STORE_DOMAIN", "SHOPIFY_ADMIN_ACCESS_TOKEN"]) {
+      if (env[key] === undefined) delete process.env[key];
+      else process.env[key] = env[key];
+    }
+  }
+
+  const now = await snapshot.ordersSnapshot();
+  const waiting = now.newOrders.map((order) => order.id);
+  for (const id of [deleted, tagged]) {
+    assert.ok(!waiting.includes(id));
+    assert.ok(now.earlier.some((order) => order.id === id));
+  }
+  for (const id of [plain, gone]) assert.ok(waiting.includes(id));
+
+  const order = (await store.readOrder(tagged))!;
+  assert.equal(order.markedInShopify, true);
+  assert.deepEqual(order.items.map((item) => [item.status, item.error]), [["done", undefined], ["done", undefined]]);
+  assert.ok(!existsSync(print), "its print is not kept for a sheet");
+  assert.equal((await jobs.createPrintJob([tagged])).ok, false);
+
+  // In a job, before the check or since: the job goes on.
+  assert.equal((await view(number)).state, "ready");
+  assert.equal((await view(racedJob)).state, "ready");
+  assert.ok(!asked.some((id) => id.endsWith(inJob)));
+});
+
 test("a job from before PDFs has none to download, and can be deleted", async () => {
   const id = await addOrder("#1110", [catalogue("whole", "A4")], { status: "done", markedInShopify: true });
   const order = (await store.readOrder(id))!;

@@ -139,8 +139,12 @@ Orders finished before jobs existed are under **Earlier orders**.
 - Once its job's sheets are made, Studio sets the order's
   `custom.print_files` metafield to the Drive folder and adds the tag
   `print-files-ready`; that tag is how Studio knows not to pick the order up
-  again. It does not touch the order note, so the Drive-links Flow above is
-  unaffected.
+  again. An order already in New orders that gets the tag some other way (by hand,
+  or from another computer) moves to **Earlier orders** at the next **Check new
+  orders**. So do orders sent back by **Delete job**, since the tag stays on: to
+  print those again, put them in a new job before the next check. Orders in a job
+  are left to their job. Studio does not touch the order note, so the Drive-links
+  Flow above is unaffected.
 - **Retry** on a failed order picks up where it stopped: finished lines are
   skipped and files already in Drive are reused.
 - **Retro Prints** and **Mini Pocket Prints** are made as bordered prints at true size,

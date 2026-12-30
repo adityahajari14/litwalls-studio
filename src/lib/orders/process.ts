@@ -29,11 +29,11 @@ import {
 import { finishOrder, ordersRoot, save } from "@/lib/orders/lifecycle";
 import { PHOTO_FORMATS, photoFormatFor } from "@/lib/orders/photo-formats";
 import { posterPieceId } from "@/lib/orders/pieces";
-import { poolAbsolutePath, poolRelativePath } from "@/lib/orders/pool-store";
+import { deletePooled, poolAbsolutePath, poolRelativePath } from "@/lib/orders/pool-store";
 import { poolPoster, writeThumb } from "@/lib/orders/print-files";
 import { renderOrderPhoto, renderPhotoPrint } from "@/lib/orders/render";
 import { makeJobSheets } from "@/lib/orders/sheets";
-import { fetchRecentOrders } from "@/lib/orders/shopify";
+import { fetchRecentOrders, ordersMarkedReady } from "@/lib/orders/shopify";
 import { fileOrderUploads } from "@/lib/orders/shopify-files";
 import {
   clearWorkFiles,
@@ -263,6 +263,8 @@ export type CheckSummary = {
   found: number;
   /** Of those, how many Studio had not seen before. */
   added: number;
+  /** Orders that left New orders because Shopify has them as ready now. */
+  removed: number;
   /** Orders that can go in a job. */
   ready: number;
 };
@@ -272,7 +274,8 @@ export type CheckSummary = {
  *
  * Only reads Shopify. Orders already known are left as they are, except that a
  * line which failed is read again when its order is not in a job: that is how a
- * link or a size fixed in Shopify gets through.
+ * link or a size fixed in Shopify gets through, and that one tagged as ready
+ * since leaves New orders.
  */
 export async function checkNewOrders(): Promise<CheckSummary> {
   const orders = await fetchRecentOrders();
@@ -312,11 +315,62 @@ export async function checkNewOrders(): Promise<CheckSummary> {
     added += 1;
   }
 
+  const removed = await retireMarkedOrders();
   const ready = (await listOrders()).filter(
     (order) => order.status !== "done" && !taken.has(order.id) && !isActive(order.id),
   ).length;
 
-  return { found, added, ready };
+  return { found, added, removed, ready };
+}
+
+/**
+ * The orders in New orders that a done tag in Shopify may take out of it.
+ *
+ * That includes one sent back by deleting its job, since the tag stays on in
+ * Shopify: to print it again, it has to go in a new job before the next check.
+ */
+async function retirable(): Promise<StudioOrder[]> {
+  const taken = ordersInJobs(await listPrintJobs());
+  return (await listOrders()).filter(
+    (order) => order.status !== "done" && !taken.has(order.id) && !isActive(order.id),
+  );
+}
+
+/**
+ * Take orders out of New orders that were tagged as ready in Shopify after
+ * Studio found them, e.g. by hand or from another computer. The records stay,
+ * as earlier orders. Returns how many.
+ */
+async function retireMarkedOrders(): Promise<number> {
+  const candidates = await retirable();
+  if (candidates.length === 0) return 0;
+  const marked = await ordersMarkedReady(candidates.map((order) => order.id));
+  if (marked.size === 0) return 0;
+
+  // Read again under the lock: one may have gone into a job while Shopify answered.
+  return withPrintJobs(async () => {
+    const orders = (await retirable()).filter((order) => marked.has(order.id));
+    for (const order of orders) {
+      const unused = order.items
+        .filter((item) => item.status !== "done")
+        .flatMap((item) => item.prints ?? []);
+      await writeOrder({
+        ...order,
+        status: "done",
+        markedInShopify: true,
+        error: undefined,
+        activity: undefined,
+        startedAt: undefined,
+        items: order.items.map((item) =>
+          item.status === "done"
+            ? item
+            : { ...item, status: "done", error: undefined, leftOut: undefined, prints: undefined },
+        ),
+      });
+      await Promise.all(unused.map((print) => deletePooled(print.file)));
+    }
+    return orders.length;
+  });
 }
 
 /** The lines of a known order that failed, as Shopify has them now. */
