@@ -1,11 +1,12 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { CropEditor } from "@/components/crop-editor";
 import { GalleryEditor, type LibraryOption } from "@/components/gallery-editor";
 import { PriceTable } from "@/components/price-table";
+import { QualityViewer } from "@/components/quality-viewer";
 import {
   Badge,
   BackLink,
@@ -32,7 +33,7 @@ import { DPI_FLOOR, sizesFor, sizesTooBigFor } from "@/lib/print/sizes";
 import { formatTitle } from "@/lib/print/title";
 import type { PartialPriceTable, PriceTable as Prices } from "@/lib/print/pricing";
 import { driveFolderUrl } from "@/lib/drive/naming";
-import { driveFiled } from "@/lib/print/types";
+import { driveFiled, hasReached } from "@/lib/print/types";
 import type {
   Batch,
   Category,
@@ -71,6 +72,8 @@ export function ReviewScreen({
   const [sizeId, setSizeId] = useState<SizeId>("A3");
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  /** The quality viewer covers the page. A ref, so the shortcuts are off at once. */
+  const covered = useRef(false);
 
   // Local edits, applied on save. Kept apart from `job` so an unsaved crop
   // drag never looks persisted when it is not.
@@ -433,6 +436,9 @@ export function ReviewScreen({
    */
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
+      // The quality viewer has the key, or covers this page: "a" there must not
+      // approve a poster nobody can see.
+      if (event.defaultPrevented || covered.current) return;
       const target = event.target as HTMLElement | null;
       // Never hijack a key while someone is typing into a field.
       if (
@@ -777,6 +783,37 @@ export function ReviewScreen({
                 : ""}
             </p>
           </Section>
+
+          {job.probe ? (
+            <Section
+              title="Print quality"
+              action={
+                hasReached(job.stage, "upscaled") ? (
+                  <Badge
+                    title={
+                      job.probe.upscaled
+                        ? "The original was too small or too soft for print, so its detail was redrawn"
+                        : "The original already had enough detail for every size"
+                    }
+                  >
+                    {job.probe.upscaled ? "AI upscaled" : "original, not upscaled"}
+                  </Badge>
+                ) : null
+              }
+            >
+              <QualityViewer
+                src={assetUrl("master.png")}
+                alt={job.metadata?.altText || job.sourceName}
+                onCover={(covering) => {
+                  covered.current = covering;
+                }}
+              />
+              <p className="mt-2 text-xs text-ink-400">
+                The full-size image every print is cut from, before cropping. Double-click to
+                jump to 100%, drag to move, Ctrl + scroll to zoom (just scroll in full screen).
+              </p>
+            </Section>
+          ) : null}
 
           {job.mockups.length > 0 ? (
             <Section
